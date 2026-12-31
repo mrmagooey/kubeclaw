@@ -247,7 +247,7 @@ fn the_guide_documents_the_notice_route_and_the_uses_entry() {
             "- `notices`: boolean, capabilities only (a tool manifest cannot): allows `POST /v1/notices` with your own service token (section 5o-2)",
             "Declaring it grants nothing by itself",
             "It mints no delegation.",
-            "`tasks`, `notices` (booleans)",
+            "`tasks`, `notices`, `exports` (booleans)",
         ],
     );
     // The hook notice limits keep their sentences and gain the exception after them; 5j says the same.

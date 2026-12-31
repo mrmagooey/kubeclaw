@@ -39,7 +39,7 @@ means nothing is declared):
   start and everything started inside it (section 5q, "Task budgets"). You cannot raise it; you may narrow it per task with `budget`
   in the task metadata (section 5g). A manifest edit changes no task that is already running.
 - `notices`: boolean, capabilities only (a tool manifest cannot): allows `POST /v1/notices` with your own service token (section 5o-2), so you can send a short plain-text notice to a user who switched notices on for you with `/notices on <your name>`. Declaring it grants nothing by itself: without that user's own grant, and without the user holding `invoke capability:<name>`, every send is the empty `404`. It mints no delegation. Register it only after every coordinator replica is upgraded (INSTALL, "Upgrading to capability notices (migration 0130)").
-- `exports`: boolean, capabilities only (a tool manifest cannot): you receive a file retrieval token for the work you start (the answer of `POST /v1/agent-runs`, and `POST /v1/tasks/:external_id/export-token` with your own service token for a task you reported), so you can read the files your runs left in `/work/out`. Your runs export whether or not you declare it; the declaration only decides whether you are handed a token. It mints no delegation.
+- `exports`: boolean, capabilities only (a tool manifest cannot): you receive a file retrieval token for the work you start (the answer of `POST /v1/agent-runs`, and `POST /v1/tasks/:external_id/export-token` with your own service token for a task you reported), so you can read the files your runs left in `/work/out` (section 5s). Your runs export whether or not you declare it; the declaration only decides whether you are handed a token. It mints no delegation.
 - `nested_calls_per_task`: capabilities only (a tool manifest cannot): an integer from 1 to 100000 that narrows how many nested gateway calls each background task of yours may make (the deployment value, 256 by default, is `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`). It can only lower the limit: the effective value is the smaller of this and the deployment value, and at least 1. A manifest without it, and a task of a tool Job or of an agent run, use the deployment value. The manifest is read at each call, so a change counts at once, also for tasks that are already running. Set it only after every coordinator replica is upgraded: an older replica refuses a manifest with a member it does not know.
 - `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Each entry is a profile name or an object `{"profile": "<name>", "tools": [..], "approvals": true, "scoped": true}` where `tools` (1 to 64 patterns, optional) narrow what runs of that profile may call and `approvals: true` (optional, background runs only; the operator sets it) lets those runs park on an approval the user decides (section 5q, "Approvals inside background runs"). Lets you start subagent runs through `POST /v1/agent-runs` for exactly those profiles: foreground runs from a live turn, and background runs under a task of yours with a Task-mode delegation (section 5q). `scoped: true` (optional; the operator sets it) makes a target scope mandatory: a background run of that profile is refused with `400 target_scope_required` while the task has none. An object entry must set `tools`, `approvals: true`, `scoped: true` or a combination. `uses.agents.profile`, `uses.agents.tools`, `uses.agents.approvals` and `uses.agents.scoped` are the members of the object form. Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
 - `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
@@ -2813,7 +2813,7 @@ Spec: `docs/specs/2026-11-21-v2-subagents.md`. Operator notes: `docs/INSTALL.md`
 | Registry tools (tool Jobs) | yes, the same ones the user may call | no (tool Jobs are not `/mcp` targets) | yes, the profile's tools narrowed by the user's grants (a capability still cannot call a tool Job itself) | no |
 | Guards | `on_tool_call` and `on_tool_result` see every inner call, mandatory `scope: "all"` guards included; the result is guarded again as the parent's tool result | `/v1/messages` output is outside `on_tool_result` and `on_turn_reply`; a `/mcp` result returned to you is judged by the `on_tool_result` guards in scope (your own guard excepted, a notice dropped) | inner calls are guarded (with `agent_started_via`); the report goes to you unguarded, and YOUR tool result is guarded by the parent turn as usual | same as an orchestrator |
 | Lineage | an `agent_run` row, `authz_audit.agent_run_id`, `_meta["kubeclaw/agent_run_id"]` | none | an `agent_run` row with `started_by = capability` and `started_via`, the same audit and `_meta` lineage | none |
-| Files and attachments | yes, both ways ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) | n/a | attachments in (with `uses.attachments`); files out are dropped | n/a |
+| Files and attachments | yes, both ways ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) | n/a | attachments in (with `uses.attachments`); files a call leaves in `/work/out` are exported and you read them with a retrieval token ([5s](#5s-files-out-of-runs-workout)), other files out are dropped | n/a |
 | Runs when | the model decides | whenever you call, within the turn | during a live turn only, synchronously, up to about 110 s | any time, long |
 | What it is for | operator-defined profiles (prompt, model, tool allow-list, limits) | logic of your own | your own control flow around a profile's loop | long work with an output file |
 
@@ -2972,7 +2972,7 @@ The run is cancelled when the parent turn ends (cancelled, replaced, finished) a
 
 ### Files
 
-A run started this way does not deliver files: the files its tools produced are dropped, and the result text ends with `[N file(s) not forwarded: runs started by a capability do not deliver files]`. If you need a file, fetch it yourself in a tool you call after the run, or have the model start the run with `kubeclaw/run_agent`.
+A run started this way does not deliver files as attachments: the files its tools returned as attachments are dropped, and the result text ends with `[N file(s) not forwarded: runs started by a capability do not deliver files]`. Files a warm sandbox call writes under `/work/out/` take another road: they are exported to the install's bucket and you read them with the file retrieval token this response carries ([5s](#5s-files-out-of-runs-workout)). For any other file, fetch it yourself in a tool you call after the run, or have the model start the run with `kubeclaw/run_agent`.
 
 ### What guards and the operator see
 
@@ -3606,6 +3606,44 @@ Each entry is an object with no other keys; the checks are `hook_config_errors` 
 | `scope` | `granted`, `all` or `own_runs` | the four guards: `on_turn_pre`, `on_turn_reply`, `on_tool_result`, `on_tool_call` (`own_runs` only on `on_tool_result` and `on_tool_call`) | `granted` | `all` runs the guard for every principal and needs `admin:roles`; `own_runs` runs it only for the inner calls of runs this capability started and needs no `admin:roles` (section 5n-4). |
 
 The lifecycle hooks (`on_principal_*`) accept none of these members. A member on a hook that does not allow it is a 400 naming the allowed hooks.
+
+## 5s. Files out of runs (`/work/out`)
+
+A warm sandbox call can hand files over without passing their bytes through the model. Whatever a `kubeclaw/sandbox_exec` command leaves under `/work/out/` (a path of at most 8 components, so at most 7 directories above the file) is, once the command has finished, streamed into the install's S3-compatible bucket and removed from the pod. The model sees one metadata line per file, never the bytes. Spec: `docs/specs/2026-12-30-v2-run-file-export.md`. The install must have exports switched on (`docs/INSTALL.md`, "Run file export"); without them nothing is exported and `/work/out` is an ordinary directory.
+
+### The convention
+
+- **Cleared before, exported after.** On an export-enabled warm sandbox the coordinator empties `/work/out` immediately before each command and, after the command has produced a result, moves the regular files it left there. So `/work/out` is not a place to keep files between calls (keep those elsewhere in `/work`), and the files exported for a call are exactly the ones that call's command wrote, even in a conversation whose pod is shared with other runs.
+- **Warm sandboxes only.** A per-call sandbox (no `warm` block) and a sandbox registered with `"export": false` never export; their description does not mention `/work/out`.
+- **What the model sees.** The sandbox description says: `/work/out/ is emptied before each command; files your command leaves there are exported after it and listed in the result (they can be read later outside this conversation's tools), then removed. Keep files you need between calls elsewhere in /work.` The result carries one bracketed line per file: `[exported out/<path>: <size> bytes, sha256 <hex>, export <id>]`, or `[not exported out/<path>: <reason>; it will be deleted before the next command in this sandbox]` for a file that was refused (over a limit, not a regular file, a name that is not allowed, the store unavailable, a failed or changed transfer). A clear that fails refuses the call before its command runs: `the sandbox could not prepare /work/out; try again`.
+- **Limits.** At most 64 files and 600 seconds of moving per call, 300 seconds per file; a file larger than `KUBECLAW_EXPORT_FILE_MAX_BYTES` (default 1 GiB) or beyond the anchor, user or install caps is not exported. Symlinks, devices, FIFOs and sockets are never followed or exported; a name with a control character is refused. A call that fails (no result) moves nothing. A file that was not exported is deleted by the next call's clear.
+- **While a file moves** the pod is busy: a sibling call waits for the move (up to about 10 minutes) instead of failing `the sandbox is busy`.
+
+### What you get, and for which work
+
+An export belongs to the anchor of the call that made it: the capability's own task (and the runs under it), or the run you started in the foreground. You can read the exports of work **you started**: runs you start with `POST /v1/agent-runs` (background under your task, or foreground) and the task you reported. You can never read the exports of a run the model started or of a live turn, even one whose tool you served; those belong to the user and the operators. Declare `"uses": {"exports": true}` in your manifest to be handed a retrieval token (a capability manifest only; your runs export whether or not you declare it, the declaration only decides whether you receive the token).
+
+### The file retrieval token
+
+A bearer credential for one anchor of yours; it reads nothing else.
+
+- **Where it comes from.** The answer of `POST /v1/agent-runs` carries `export_token`: with `"background": true` in the `202` view (and a replayed start), for your own task; in the foreground answer, for the run's anchor. A capability that only answers plain tool calls and reports a task with `_meta["kubeclaw/task"]` fetches one: `POST /v1/tasks/<external_id>/export-token` with your service token (the same admission as the task routes, `uses.exports`) answers `201 {"export_token": "...", "expires_at": "..."}` for that task, running or ended. Call the same route to refresh a token before it expires. A task that is not yours is the task routes' `404`.
+- **Lifetime.** 30 days plus the install's retention after the token is minted, so it outlives the files of any normal task; in practice it stops working earlier because the rows do (`404`). It is never valid forever.
+- **Revocation.** The coordinator checks state on every use: the service principal not active (an operator disabled it) or its token epoch above the token's (an operator rotated its service token) is `401 token_revoked`; deleting the capability is `403 via_unknown`; a live manifest that no longer declares `uses.exports` is `403 not_declared`. Rotating the coordinator's signing keys does not revoke it. Treat it as a secret: never put it in a `tools/call` request, a log line or a result the model sees.
+
+### The routes
+
+Send the token as `Authorization: Bearer <token>` or in the `x-kubeclaw-export-token` header, on the gateway (the same address as your other gateway calls).
+
+| Route | Answer |
+|---|---|
+| `GET <gateway route>/v1/exports` | `{items, next_cursor}`: the `ready` exports of the token's anchor, oldest first; `limit` 1 to 100 (default 100) and `cursor`. An item is `{id, path, size, sha256, run_id, sandbox, created_at, expires_at}`. |
+| `GET <gateway route>/v1/exports/<id>` | The bytes: `application/octet-stream` with `Content-Length`, `X-Kubeclaw-Export-Sha256` and `X-Kubeclaw-Export-Path` (RFC 5987 encoded). No range requests; `HEAD` answers `405`. |
+| `DELETE <gateway route>/v1/exports/<id>` | `204`; the object is deleted shortly after. Deleting an id you already deleted is `204` while its row is still there and `404` once the sweep has removed it. |
+
+An id that is not yours (another anchor, another capability, not a UUID, still uploading, or past its retention) is one `404 not_found_error` (`unknown export`), never told apart. Verify the bytes against `X-Kubeclaw-Export-Sha256`: the coordinator checks the hash as it streams and ends the connection early on a mismatch, so a body shorter than `Content-Length` is a failed read, not a short file. A full read pool is `429` with `Retry-After: 1` (8 reads per coordinator replica, 2 per capability). Every read and delete is audited; reads have no quota bucket, only those permits.
+
+Retention: an export stays readable for the install's retention window (default 3 days) after its anchor ends; the user and the operator can read it, and the user's own export routes and the operator's `admin:exports` routes are the other two ways in (`docs/ADMIN-API.md`, "Exports").
 
 ## 6. What to expect
 
