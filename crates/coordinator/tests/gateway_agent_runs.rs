@@ -659,7 +659,7 @@ impl AgentLauncher for Hold {
         while !self.open.load(Ordering::SeqCst) {
             let _ = tokio::time::timeout(Duration::from_millis(20), self.release.notified()).await;
         }
-        AgentRunOutcome::Ok(AgentRunResult { run_id: Uuid::new_v4(), status: kubeclaw_store::agent_run::RunStatus::Completed, is_error: false, content: vec![json!({"type": "text", "text": "held"})] })
+        AgentRunOutcome::Ok(AgentRunResult { run_id: Uuid::new_v4(), status: kubeclaw_store::agent_run::RunStatus::Completed, is_error: false, content: vec![json!({"type": "text", "text": "held"})], anchor: kubeclaw_store::run_export::Anchor::Run(Uuid::nil()) })
     }
 }
 
@@ -778,7 +778,7 @@ impl AgentLauncher for Script {
 }
 
 fn ok_result() -> AgentRunOutcome {
-    AgentRunOutcome::Ok(AgentRunResult { run_id: Uuid::new_v4(), status: kubeclaw_store::agent_run::RunStatus::Completed, is_error: false, content: vec![json!({"type": "text", "text": "x"})] })
+    AgentRunOutcome::Ok(AgentRunResult { run_id: Uuid::new_v4(), status: kubeclaw_store::agent_run::RunStatus::Completed, is_error: false, content: vec![json!({"type": "text", "text": "x"})], anchor: kubeclaw_store::run_export::Anchor::Run(Uuid::nil()) })
 }
 
 #[tokio::test]

@@ -1101,6 +1101,23 @@ fn uses_notices_is_a_boolean_on_capabilities_only() {
 }
 
 #[test]
+fn uses_exports_is_a_boolean_on_capabilities_only() {
+    let with = |m: serde_json::Value, uses: serde_json::Value| {
+        let mut m = m;
+        m["uses"] = uses;
+        m
+    };
+    for ok in [json!({"exports": true}), json!({"exports": false, "tasks": true})] {
+        assert!(validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), ok.clone())).is_ok(), "{ok}");
+    }
+    assert!(validate(SchemaKind::ManifestCapability, &with(capability_with(json!({})), json!({"exports": "yes"}))).is_err());
+    assert!(
+        validate(SchemaKind::ManifestTool, &with(tool_with(json!({})), json!({"exports": true}))).is_err(),
+        "uses.exports is refused on a tool manifest"
+    );
+}
+
+#[test]
 fn uses_tasks_is_a_boolean_on_capabilities_only() {
     let with = |m: serde_json::Value, uses: serde_json::Value| {
         let mut m = m;

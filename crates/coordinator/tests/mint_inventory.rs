@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// `(file under src/, enclosing fn, method)`, one row per production call. 21 sites of spec 6.3; site 13 is the `mint_tunnel` call
-/// that takes no claim.
+/// that takes no claim. A 22nd, the file retrieval token (`mint_export_read`), takes no target scope either: it reads exports only.
 const SITES: &[(&str, &str, &str)] = &[
     (
         "jobs/k8s/foreground.rs",
@@ -35,6 +35,7 @@ const SITES: &[(&str, &str, &str)] = &[
         "mint_delegation",
     ),
     ("gateway/tasks.rs", "delegation_run", "mint_delegation"),
+    ("gateway/export_token.rs", "mint", "mint_export_read"),
     (
         "gateway/exchange.rs",
         "mint_broker_token",
@@ -75,6 +76,7 @@ const METHODS: &[&str] = &[
     "mint_tunnel",
     "mint_tunnel_until",
     "mint_delegation",
+    "mint_export_read",
 ];
 
 fn src_root() -> PathBuf {

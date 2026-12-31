@@ -343,6 +343,7 @@ mod tests {
             "/v1/tasks/x/extend",
             "/v1/tasks/x/cancel",
             "/v1/tasks/x/complete",
+            "/v1/tasks/x/export-token",
             "/v1/tasks/self/progress",
             "/v1/egress-events",
             "/v1/service-token",

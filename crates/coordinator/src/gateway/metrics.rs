@@ -626,6 +626,7 @@ mod tests {
             ("/v1/tasks/x", "tasks"),
             ("/v1/tasks/x/extend", "tasks"),
             ("/v1/tasks/x/cancel", "tasks"),
+            ("/v1/tasks/x/export-token", "tasks"),
             ("/v1/tasks/self/output", "task_self"),
             ("/v1/agent-runs", "agent_runs"),
             ("/v1/broker/jobs/abc", "broker_jobs"),

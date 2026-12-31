@@ -3260,6 +3260,9 @@
               "embeddings": {
                 "type": "boolean"
               },
+              "exports": {
+                "type": "boolean"
+              },
               "llm": {
                 "type": "boolean"
               },
@@ -3729,6 +3732,9 @@
               "embeddings": {
                 "type": "boolean"
               },
+              "exports": {
+                "type": "boolean"
+              },
               "llm": {
                 "type": "boolean"
               },
@@ -4094,6 +4100,9 @@
                 "type": "boolean"
               },
               "embeddings": {
+                "type": "boolean"
+              },
+              "exports": {
                 "type": "boolean"
               },
               "llm": {

@@ -16,6 +16,7 @@ pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+pub(crate) mod export_token;
 mod forward_step;
 mod peer_routes;
 pub(crate) mod inflight;
@@ -1629,7 +1630,8 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs` (a background start), `GET /v1/agent-runs`, `GET /v1/agent-runs/:id`,
 /// `POST /v1/agent-runs/:id/cancel` (the read, list and cancel routes of capability-started runs), `POST /v1/notices` (a capability's notice for a user who switched it on), `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks` (a capability's list of its own tasks), `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/tasks/:external_id/extend` (it moves the deadline of its own running task later), `POST /v1/tasks/:external_id/cancel` (it ends its own running task as cancelled), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/export-token` (a file retrieval token for its own task's
+/// exports), `POST /v1/tasks/:external_id/progress`, `GET /v1/tasks` (a capability's list of its own tasks), `GET /v1/tasks/:external_id` (a capability's read of its own task), `POST /v1/tasks/:external_id/extend` (it moves the deadline of its own running task later), `POST /v1/tasks/:external_id/cancel` (it ends its own running task as cancelled), `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
 /// backtracks to `:external_id` for `/v1/tasks/self/complete`, `/self/delegation` and `/self/cancel`. `self` is still a reserved
@@ -1687,6 +1689,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/:external_id/delegation",
             post(tasks::delegation_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/tasks/:external_id/export-token",
+            post(export_token::handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/tasks/:external_id/progress",
