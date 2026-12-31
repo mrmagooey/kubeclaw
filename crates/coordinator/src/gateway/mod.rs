@@ -17,6 +17,7 @@ pub mod embeddings;
 pub mod error;
 pub mod exchange;
 pub(crate) mod export_token;
+pub mod exports;
 mod forward_step;
 mod peer_routes;
 pub(crate) mod inflight;
@@ -1637,7 +1638,8 @@ async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<
 /// backtracks to `:external_id` for `/v1/tasks/self/complete`, `/self/delegation` and `/self/cancel`. `self` is still a reserved
 /// external id, because a capability task named `self` could never report progress through
 /// `/v1/tasks/self/progress`), and
-/// `GET /v1/attachments/:handle`, and `POST /v1/service-token` (the workload-identity exchange of a
+/// `GET /v1/attachments/:handle`, `GET /v1/exports`, `GET /v1/exports/:id` and `DELETE /v1/exports/:id` (a capability's exports, with a
+/// file retrieval token, not a delegation), and `POST /v1/service-token` (the workload-identity exchange of a
 /// ServiceAccount token for a service delegation; it is NOT behind `authenticate`);
 /// anything else is a 404/405 in the Anthropic error shape. `GET /v1/broker/jobs/:jid` and `POST /v1/egress-events` check the broker's
 /// own token before taking any permit and then take the `broker_jobs` and `egress` pools directly.
@@ -1717,6 +1719,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/tasks/self/output/finish",
             post(task_self::finish_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/exports",
+            get(exports::list_handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/exports/:id",
+            get(exports::get_handler)
+                .delete(exports::delete_handler)
+                .fallback(method_not_allowed),
         )
         .route(
             "/v1/attachments/:handle",

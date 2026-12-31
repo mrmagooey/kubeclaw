@@ -7,6 +7,7 @@ pub mod config;
 pub mod memory;
 pub mod metrics;
 pub mod protocol;
+pub mod serve;
 pub mod store;
 pub mod upload;
 
@@ -109,6 +110,8 @@ pub struct Exports {
     available: AtomicBool,
     transfers: Arc<tokio::sync::Semaphore>,
     reads: Arc<Mutex<ReadState>>,
+    /// The content routes' no-progress watchdog ([`serve::NO_PROGRESS`]; tests shorten it).
+    no_progress: std::time::Duration,
 }
 
 impl std::fmt::Debug for Exports {
@@ -123,13 +126,28 @@ impl std::fmt::Debug for Exports {
 impl Exports {
     /// Starts available; the wiring probes once before serving and records the answer.
     pub fn new(config: ExportConfig, store: Arc<dyn ExportStore>) -> Arc<Exports> {
+        Self::with_no_progress(config, store, serve::NO_PROGRESS)
+    }
+
+    /// [`Exports::new`] with another no-progress window for content reads (tests; production: [`serve::NO_PROGRESS`]).
+    pub fn with_no_progress(
+        config: ExportConfig,
+        store: Arc<dyn ExportStore>,
+        no_progress: std::time::Duration,
+    ) -> Arc<Exports> {
         Arc::new(Exports {
             config,
             store,
             available: AtomicBool::new(true),
             transfers: Arc::new(tokio::sync::Semaphore::new(MAX_TRANSFERS)),
             reads: Arc::new(Mutex::new(ReadState::default())),
+            no_progress,
         })
+    }
+
+    /// How long a content read may make no progress before it is ended.
+    pub fn no_progress(&self) -> std::time::Duration {
+        self.no_progress
     }
 
     /// Whether the last probe reached the bucket.

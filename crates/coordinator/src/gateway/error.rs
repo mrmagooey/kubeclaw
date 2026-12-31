@@ -136,6 +136,12 @@ pub enum Reason {
     TargetScopeConflict,
     /// Background runs: the task already started a run without a scope, so one cannot be added now (409).
     TargetScopeTooLate,
+    /// Exports: an id that is not a UUID, of another anchor or capability, not readable, or exports are off (one indistinguishable 404).
+    UnknownExport,
+    /// Exports: the bucket failed or stalled before the first byte of a read.
+    ExportStorageUnavailable,
+    /// Exports: 8 content reads in flight on this replica, or 2 for this capability; `Retry-After: 1`.
+    ExportReadBusy,
 }
 
 impl Reason {
@@ -217,7 +223,7 @@ impl Reason {
                 "invalid_request_error",
                 "target_scope_too_late: the task already started a run without a target scope; a scope cannot be added now",
             ),
-            _ => unreachable!("not a background-run reason"),
+            _ => self.export_parts(),
         }
     }
 
@@ -266,6 +272,25 @@ impl Reason {
                 "guard_hops_required: a capability that declares an on_tool_call or on_tool_result hook must call through the delegation it was handed, not its own token",
             ),
             _ => self.background_parts(),
+        }
+    }
+
+    /// The export route refusals (docs/specs/2026-12-30-v2-run-file-export.md 8.7, 8.8), the end of `parts`' fallback chain.
+    fn export_parts(self) -> (StatusCode, &'static str, &'static str) {
+        use StatusCode as S;
+        match self {
+            Reason::UnknownExport => (S::NOT_FOUND, "not_found_error", "not_found: unknown export"),
+            Reason::ExportStorageUnavailable => (
+                S::BAD_GATEWAY,
+                "api_error",
+                "upstream_unavailable: export storage is unavailable",
+            ),
+            Reason::ExportReadBusy => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "concurrency_cap: too many export reads in flight",
+            ),
+            _ => unreachable!("not a background-run or export reason"),
         }
     }
 
@@ -331,7 +356,7 @@ impl Reason {
             | Reason::OutsideRunScope
             | Reason::OutsideKeyScope
             | Reason::ApprovalRequired | Reason::GuardHopsRequired | Reason::TaskDeadlineTooClose | Reason::IdempotencyKeyUsed | Reason::RequestInProgress | Reason::TooManyRuns | Reason::CapacityReached | Reason::StartBusy | Reason::DatabaseBusy | Reason::TargetScopeInvalid | Reason::TargetScopeRequired | Reason::TargetScopeConflict | Reason::TargetScopeTooLate
-            | Reason::TaskSpendExceeded(_) | Reason::TaskSpendUnavailable | Reason::InvalidText | Reason::NoticeRateLimited { .. } => self.tool_gate_parts(),
+            | Reason::TaskSpendExceeded(_) | Reason::TaskSpendUnavailable | Reason::InvalidText | Reason::NoticeRateLimited { .. } | Reason::UnknownExport | Reason::ExportStorageUnavailable | Reason::ExportReadBusy => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -540,7 +565,7 @@ impl Reason {
             | NoConversation => {
                 "permission_error"
             }
-            NotFound | OperationNotConfigured | AttachmentNotFound => "not_found_error",
+            NotFound | OperationNotConfigured | AttachmentNotFound | UnknownExport => "not_found_error",
             BudgetExceeded
             | TaskBudgetExceeded
             | TaskSpendExceeded(_)
@@ -552,7 +577,8 @@ impl Reason {
             | NoticeRateLimited { .. }
             | TooManyRuns
             | CapacityReached
-            | ConcurrencyCap => "rate_limit_error",
+            | ConcurrencyCap
+            | ExportReadBusy => "rate_limit_error",
             UpstreamTransport
             | UpstreamResponseTooLarge
             | GatewayTimeout
@@ -562,7 +588,8 @@ impl Reason {
             | TaskSpendUnavailable
             | StartBusy
             | DatabaseBusy
-            | OutputBusy => "server_error",
+            | OutputBusy
+            | ExportStorageUnavailable => "server_error",
         }
     }
 
@@ -614,7 +641,11 @@ impl Reason {
         }
         if matches!(
             self,
-            Reason::ConcurrencyCap | Reason::StartBusy | Reason::DatabaseBusy | Reason::TaskSpendUnavailable
+            Reason::ConcurrencyCap
+                | Reason::StartBusy
+                | Reason::DatabaseBusy
+                | Reason::TaskSpendUnavailable
+                | Reason::ExportReadBusy
         ) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(1u64));
         }
@@ -858,6 +889,9 @@ mod tests {
             (Reason::UpstreamTransport, S::BAD_GATEWAY, "api_error"),
             (Reason::GatewayTimeout, S::GATEWAY_TIMEOUT, "timeout_error"),
             (Reason::Internal, S::INTERNAL_SERVER_ERROR, "api_error"),
+            (Reason::UnknownExport, S::NOT_FOUND, "not_found_error"),
+            (Reason::ExportStorageUnavailable, S::BAD_GATEWAY, "api_error"),
+            (Reason::ExportReadBusy, S::TOO_MANY_REQUESTS, "rate_limit_error"),
         ];
         for (reason, status, ty) in cases {
             assert_eq!(reason.status(), *status, "{reason:?}");
@@ -1211,6 +1245,9 @@ mod tests {
             (Reason::NoticeRateLimited { retry_after_secs: 5 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "rate_limited"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
             (Reason::ServiceBudgetExceeded { retry_after_secs: 9 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded"),
+            (Reason::UnknownExport, S::NOT_FOUND, "not_found_error", "not_found"),
+            (Reason::ExportStorageUnavailable, S::BAD_GATEWAY, "server_error", "upstream_unavailable"),
+            (Reason::ExportReadBusy, S::TOO_MANY_REQUESTS, "rate_limit_error", "concurrency_cap"),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -1280,12 +1317,15 @@ mod tests {
             Reason::TaskSpendUnavailable => 62,
             Reason::InvalidText => 63,
             Reason::NoticeRateLimited { .. } => 64,
+            Reason::UnknownExport => 65,
+            Reason::ExportStorageUnavailable => 66,
+            Reason::ExportReadBusy => 67,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..65).collect::<Vec<_>>(),
+            (0..68).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1309,6 +1349,7 @@ mod tests {
                         | Reason::DatabaseBusy
                         | Reason::ConcurrencyCap
                         | Reason::TaskSpendUnavailable
+                        | Reason::ExportReadBusy
                 ),
                 "{reason:?}"
             );
@@ -1373,6 +1414,32 @@ mod tests {
                 ErrorShape::OpenAi => serde_json::json!({"error":{"message":M,"type":"authentication_error","code":"call_ended"}}),
             };
             assert_eq!(v, expect, "{shape:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_export_reasons_render_their_fixed_texts() {
+        for (reason, status, message, retry) in [
+            (Reason::UnknownExport, StatusCode::NOT_FOUND, "not_found: unknown export", None),
+            (
+                Reason::ExportStorageUnavailable,
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable: export storage is unavailable",
+                None,
+            ),
+            (
+                Reason::ExportReadBusy,
+                StatusCode::TOO_MANY_REQUESTS,
+                "concurrency_cap: too many export reads in flight",
+                Some("1"),
+            ),
+        ] {
+            let resp = reason.into_response();
+            assert_eq!(resp.status(), status, "{reason:?}");
+            assert_eq!(resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()), retry, "{reason:?}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["error"]["message"], message);
         }
     }
 
