@@ -468,7 +468,8 @@ fn path_status_and_redirect_relayed_verbatim(plane: &dyn DataPlane) -> BoxFuture
     .boxed()
 }
 
-/// Hop-by-hop response headers are stripped, the others relayed, and the body is re-framed as chunked.
+/// Hop-by-hop response headers are stripped, the others relayed, and the upstream's `Content-Length` frames the relayed body (a
+/// streamed download keeps its size, and an upstream that ends early is a short body, not a clean chunked end).
 fn path_response_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let reply = Reply::Custom {
@@ -498,14 +499,14 @@ fn path_response_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             "{:?}",
             resp.headers
         );
-        assert!(
-            resp.header("content-length").is_none(),
+        assert_eq!(
+            resp.header("content-length"),
+            Some("4"),
             "{:?}",
             resp.headers
         );
-        assert_eq!(
-            resp.header("transfer-encoding"),
-            Some("chunked"),
+        assert!(
+            resp.header("transfer-encoding").is_none(),
             "{:?}",
             resp.headers
         );

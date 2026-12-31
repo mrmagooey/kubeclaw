@@ -277,7 +277,7 @@ fn strip_first_filter_precedes_authz() {
 
 /// N3 Task 10: the response side the conformance suite needs. The first local-reply mapper leaves the decision's own
 /// refusals (flag UAEX) untouched, every later one carries an empty or fixed body, the access log is not batched, and
-/// the Lua filter owns the 101 header allow-list and the content-length strip.
+/// the Lua filter owns the 101 header allow-list and never strips an upstream's content-length.
 #[test]
 fn response_side_follows_task_10() {
     let d = doc();
@@ -333,10 +333,13 @@ fn response_side_follows_task_10() {
         "sec-websocket-accept",
         "sec-websocket-extensions",
         "upstream request failed",
-        "content-length",
     ] {
         assert!(lua.contains(needle), "the Lua filter lost {needle}");
     }
+    assert!(
+        !lua.contains("remove(\"content-length\")"),
+        "the upstream's content-length is relayed, never stripped"
+    );
 }
 
 #[test]
