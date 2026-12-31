@@ -7,8 +7,8 @@ use super::super::{
     approval_routes, audit_export, audit_routes, binding_routes, channel_instance_routes,
     channel_token_routes, conversation_routes, delegated_activity, delegated_api,
     delegated_approvals, delegated_audit, delegated_runs, discovery_routes, egress_routes,
-    group_routes, identity_routes, notice_grant_routes, permissions_routes, quota_routes,
-    registration_routes, registry_routes, retention_routes, role_routes, run_events,
+    export_routes, group_routes, identity_routes, notice_grant_routes, permissions_routes,
+    quota_routes, registration_routes, registry_routes, retention_routes, role_routes, run_events,
     sandbox_routes, schedule_routes, secret_routes, service_routes, service_token_routes,
     session_routes, task_routes, tool_call_api, tool_output_rule_routes, tool_surface_routes,
     turn_routes, usage_routes, user_routes, volume_routes, watchers_routes,
@@ -68,6 +68,7 @@ pub fn declared() -> &'static [RouteDoc] {
         docs.extend(conversation_routes::api());
         docs.extend(retention_routes::api());
         docs.extend(volume_routes::api());
+        docs.extend(export_routes::api());
         docs.extend(super::serve::api());
         docs.push(crate::net::healthz_doc());
         docs

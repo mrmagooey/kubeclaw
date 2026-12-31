@@ -328,22 +328,9 @@ async fn read(state: &GatewayState, id: &str, headers: &HeaderMap) -> Result<Res
         return Err(Reason::ExportReadBusy);
     };
     audit_row(state, &reader, "read", &row).await?;
-    let no_progress = reader.exports.no_progress();
-    let body = serve::open(reader.exports.store.as_ref(), &row.object_key, no_progress)
+    serve::response(&reader.exports, &row, expected, permit)
         .await
-        .map_err(|e| {
-            // The store's error text can carry a response body; the export id and the kind are enough.
-            let kind = if matches!(e, crate::export::StoreError::NotFound) {
-                "missing"
-            } else {
-                "failed"
-            };
-            tracing::error!(export = %row.id, kind, "an export read could not open its object");
-            Reason::ExportStorageUnavailable
-        })?;
-    let mut resp = Response::new(serve::verified(body, expected, no_progress, permit));
-    *resp.headers_mut() = serve::headers(&row);
-    Ok(resp)
+        .ok_or(Reason::ExportStorageUnavailable)
 }
 
 pub(crate) async fn delete_handler(

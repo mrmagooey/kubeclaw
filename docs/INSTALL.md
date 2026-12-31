@@ -5807,7 +5807,7 @@ It prints the user's effective grants (own and groups', as the policy engine com
 kubeclaw-admin user watchers alice          # access grants onto alice in force now; --all adds revoked and expired ones
 ```
 
-It prints both parts of the answer (`GET /admin/users/:username/watchers`). `delegates` are the access grants onto alice (`access-grant create`); the key is `null` when you lack `read admin:access_grants`. `operators` are the other way to see a user: every active user who, directly or through a group, holds `read` (or `admin`) on `admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations` or `admin:*` sees every user's data of that kind without any grant; each entry names the role and binding it came through (`via`) and which resources it holds (`sees`). Disabled users are not listed. `user permissions <operator>` answers it for one person.
+It prints both parts of the answer (`GET /admin/users/:username/watchers`). `delegates` are the access grants onto alice (`access-grant create`); the key is `null` when you lack `read admin:access_grants`. `operators` are the other way to see a user: every active user who, directly or through a group, holds `read` (or `admin`) on `admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations`, `admin:exports` or `admin:*` sees every user's data of that kind without any grant; each entry names the role and binding it came through (`via`) and which resources it holds (`sees`). Disabled users are not listed. `user permissions <operator>` answers it for one person.
 
 **Why was this denied (or: would this be allowed)?**
 
@@ -6770,6 +6770,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
 | `admin:channels` | channel manifests in the registry |
 | `admin:conversations` | listing, erasing and binding conversations (`conversation ls`, `rm`, `set-owner`) |
+| `admin:exports` | listing and reading the files runs exported (`read`), deleting them (`admin`) |
 | `admin:groups` | groups and their membership |
 | `admin:quota` | quota buckets |
 | `admin:registration` | the OIDC self-registration policy (`registration get`, `registration set`) |

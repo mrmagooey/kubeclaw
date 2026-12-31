@@ -8,8 +8,10 @@
 
 use super::metrics;
 use super::store::{ExportStore, StoreError};
+use super::{Exports, ReadPermit};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
+use axum::response::Response;
 use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
 use kubeclaw_store::run_export::ExportRow;
@@ -67,6 +69,34 @@ pub async fn open(
         Ok(Some(Err(e))) => Err(e),
         Ok(Some(Ok(first))) => Ok(futures::stream::iter([Ok(first)]).chain(body).boxed()),
     }
+}
+
+/// The whole answer of a content read once the caller has admitted it (row resolved, permit taken, audit row written): GetObject, the
+/// headers of [`headers`] and the verified body. `None` when the bucket fails or stalls before the first byte (the caller answers its
+/// own `502`); the permit is released then. Shared by the gateway, user and operator routes, so there is one streaming path.
+pub async fn response(
+    exports: &Exports,
+    row: &ExportRow,
+    expected: Expected,
+    permit: ReadPermit,
+) -> Option<Response> {
+    let no_progress = exports.no_progress();
+    let body = match open(exports.store.as_ref(), &row.object_key, no_progress).await {
+        Ok(body) => body,
+        Err(e) => {
+            // The store's error text can carry a response body; the export id and the kind are enough.
+            let kind = if matches!(e, StoreError::NotFound) {
+                "missing"
+            } else {
+                "failed"
+            };
+            tracing::error!(export = %row.id, kind, "an export read could not open its object");
+            return None;
+        }
+    };
+    let mut resp = Response::new(verified(body, expected, no_progress, permit));
+    *resp.headers_mut() = headers(row);
+    Some(resp)
 }
 
 /// Why a read was ended early.

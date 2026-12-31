@@ -940,6 +940,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
             config.admin_oidc.as_ref().map(|c| c.issuer.as_str()),
         ))
         .with_usage(usage.clone())
+        .with_exports(turn_control.exports().cloned())
         .with_peers(forwarder),
     );
 

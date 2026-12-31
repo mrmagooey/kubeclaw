@@ -81,6 +81,10 @@ fn success_responses(d: &RouteDoc) -> Map<String, Value> {
                 "description": "A stream of newline-delimited JSON, oldest first; every line matches `x-kubeclaw-line-schema`.",
                 "content": { "application/x-ndjson": { "schema": { "type": "string" }, "x-kubeclaw-line-schema": row } }
             }),
+            Resp::Binary => json!({
+                "description": "The raw bytes of the file; `Content-Length` is its size and `X-Kubeclaw-Export-Sha256` its digest. The connection is aborted (fewer bytes than `Content-Length`) when the bytes do not match.",
+                "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+            }),
             Resp::Events => json!({
                 "description": "A server-sent-events stream (convention 10); the frames are listed under `x-kubeclaw-events`.",
                 "content": { "text/event-stream": { "schema": { "type": "string" } } }
