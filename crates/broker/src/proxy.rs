@@ -802,16 +802,25 @@ pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
     let status = resp.status();
     let resp_headers = resp.headers().clone();
     let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
+    // A single valid upstream `Content-Length` (no Transfer-Encoding) is relayed: hyper frames the streamed body by it, so a
+    // client learns the size up front and an upstream that ends early surfaces as a short body (the connection is cut), not
+    // as a clean chunked end. Without one the body is chunked. reqwest is built without decompression here, so the upstream's
+    // length is the length of the bytes relayed.
+    // The header itself, not the body's size hint: a reply to HEAD keeps the length the upstream declared.
+    let length = declared_length(&resp_headers).ok().flatten();
     let mut builder = Response::builder().status(status);
     for (name, value) in resp_headers.iter() {
         if strip.contains(name) {
             continue;
         }
-        // Skip framing headers: the streamed body below gets its own framing from axum/hyper.
+        // Framing headers are set below from `length`, never copied.
         if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
             continue;
         }
         builder = builder.header(name.clone(), value.clone());
+    }
+    if let Some(n) = length {
+        builder = builder.header(header::CONTENT_LENGTH, n);
     }
     // Stream, don't buffer: this is what makes an SSE/streaming LLM response usable through the broker.
     let mut out = builder

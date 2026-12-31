@@ -994,6 +994,28 @@ async fn passthrough_route_stamps_nothing_and_needs_no_token() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
+/// A relayed reply keeps the upstream's `Content-Length`: a client of a streamed download (a run file export through the
+/// `kubeclaw-gateway` passthrough) learns the size up front and sees a short body as a short body, not a clean end.
+#[tokio::test]
+async fn a_relayed_reply_keeps_the_upstream_content_length() {
+    let (upstream, _) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = spawn_broker(upstream, dir.path(), KeyRing::generate("k1"), false).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/open/whatever"))
+        .body("hi")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert!(resp.headers().get("transfer-encoding").is_none(), "{:?}", resp.headers());
+    let declared = resp.content_length().expect("the upstream's Content-Length is relayed");
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(declared, body.len() as u64);
+}
+
 /// `GET /keys` is the one route a T2 capability — which can reach the
 /// broker and nothing else — is meant to call: it needs the broker's public
 /// verification keys to check identity tokens, and must never receive

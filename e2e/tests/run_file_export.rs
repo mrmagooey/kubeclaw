@@ -12,7 +12,7 @@
 // sh/dd/head/rev/sha256sum: busybox applets of the fixture image; every command runs as `sh -c`) and `box-export-conv` (the same, scoped
 // to the conversation, for live turns and a model's subagent run), the agent profile `e2e_export_box` (tools: exactly the sandbox tool),
 // the echo capability's `uses` with `exports: true` (the retrieval token comes with the 202 of a run start), a second registered capability
-// `rfe-other` (its own task row is copied from a real one, as e2e/tests/task_state.rs does, so it can mint a token of its own), three users
+// `rfe_other` (its own task row is copied from a real one, as e2e/tests/task_state.rs does, so it can mint a token of its own), three users
 // with a channel each (the owner, a user whose data is erased, and through the admin CLI a second user with no exports), and three
 // operators holding `read admin:exports`, `read` + `admin admin:exports`, or an unrelated admin permission. Every user and operator reads
 // through an admin API key on the admin listener.
@@ -54,7 +54,7 @@ const ADMIN: &str = "rfe-admin";
 const ADMIN_PW: &str = "rfe-admin-password-1";
 const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 /// The second capability only needs a registry row and a service principal: nothing calls its endpoint.
-const OTHER_CAPABILITY: &str = "rfe-other";
+const OTHER_CAPABILITY: &str = "rfe_other";
 const OTHER_ENDPOINT: &str = "http://capability-summarise.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 const IMAGE: &str = "tool-sandbox-fixture:e2e";
 const SANDBOX: &str = "box-export";
@@ -1208,25 +1208,34 @@ fn the_bytes_never_reach_model_context_logs_or_the_database() -> Result<()> {
         got.body
     );
 
-    // Model context: every request fake-llm received for this turn carries the metadata line and the reversed literal, never the marker.
+    // Model context. fake-llm records a request's `system` but never its `messages`, so what the model was given for the call is read
+    // from its reply instead: the ordinary tool-result rule answers `tool result received: <the tool_result content, verbatim>`. The rest
+    // of the turn's context is the user's own text (which carries only the reversed literal) and the system prompts recorded below.
+    ensure!(
+        reply.contains("tool result received:"),
+        "positive control: the reply echoes the tool result the model was given: {reply:?}"
+    );
+    ensure!(
+        reply.contains(&format!("export {}", note.id)),
+        "the model sees the metadata line: {reply:?}"
+    );
+    ensure!(
+        !reply.contains(&marker),
+        "the marker reached the model: {reply:?}"
+    );
     let calls = fake_llm_call_list(fake_llm.local_port)?;
     let ours: Vec<String> = calls[calls_before.min(calls.len())..]
         .iter()
+        .filter(|c| c["path"] == "/v1/messages")
         .map(Value::to_string)
-        .filter(|c| c.contains(&reversed))
         .collect();
     ensure!(
         !ours.is_empty(),
         "positive control: the turn's model requests were recorded"
     );
     ensure!(
-        ours.iter()
-            .any(|c| c.contains(&format!("export {}", note.id))),
-        "the model sees the metadata line"
-    );
-    ensure!(
         ours.iter().all(|c| !c.contains(&marker)),
-        "the marker reached the model"
+        "the marker reached a model request"
     );
     // The stored tool row and transcript carry the metadata line, not the bytes.
     let tool_rows = psql_scalar(&format!(
