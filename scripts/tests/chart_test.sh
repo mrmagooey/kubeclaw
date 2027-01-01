@@ -106,7 +106,10 @@ import glob, re, sys
 allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
-    r"|with \.Values\.coordinator\.(?:extraEnv|adminClients|extraVolumes|extraVolumeMounts)|range \.|\.(?:name|value) \| quote"
+    r"|with \.Values\.coordinator\.(?:extraEnv|adminClients|extraVolumes|extraVolumeMounts)|range \."
+    r"|if not \(kindIs \"slice\" \.\)"
+    r"|fail \"coordinator\.(?:adminClients must be a list of NetworkPolicy peers|extraVolumes must be a list of volume objects"
+    r"|extraVolumeMounts must be a list of volumeMount objects)\"|\.(?:name|value) \| quote"
     r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)"
     r"|if and \$\.Values\.coordinator\.egressProfiles \(eq \.name \"KUBECLAW_EGRESS_PROFILES_PATH\"\)"
     r"|fail \"coordinator\.extraEnv: KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator\.egressProfiles\"|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
@@ -257,6 +260,9 @@ else
   render egressenv --set coordinator.extraEnv[0].name=KUBECLAW_EGRESS_PROFILES_PATH --set coordinator.extraEnv[0].value=/mnt/p.json; check "helm template (KUBECLAW_EGRESS_PROFILES_PATH in extraEnv without egressProfiles)" $?
   fails extraenv-exports 'KUBECLAW_EXPORT_S3_BUCKET is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_EXPORT_S3_BUCKET --set coordinator.extraEnv[0].value=x
   fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
+  fails adminclients-not-a-list 'coordinator.adminClients must be a list' --set-string coordinator.adminClients=oops
+  fails extravolumes-not-a-list 'coordinator.extraVolumes must be a list' --set coordinator.extraVolumes.name=x
+  fails extravolumemounts-not-a-list 'coordinator.extraVolumeMounts must be a list' --set-string coordinator.extraVolumeMounts=oops
   fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
   fails servicecidr-empty 'network.serviceCIDR must be set' --set broker.publicHttpsEgress=true --set network.serviceCIDR=
   # a second release in one cluster: its own namespace and its own two DNS Service addresses (the chart's network.* values)

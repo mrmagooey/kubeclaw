@@ -281,7 +281,19 @@ BROKER_PROBES = (
 
 
 # coordinator.adminClients: more NetworkPolicy peers of the admin listener's (9002) ingress rule, appended to its `from`.
-ADMIN_PEERS = "{{- with .Values.coordinator.adminClients }}\n{{- toYaml . | nindent 4 }}\n{{- end }}\n"
+def _list_of(value, what, indent):
+    """`{{- with .Values.<value> }}`: refuses anything but a list (like broker.extraEgress), then renders it verbatim at `indent`."""
+    return (
+        f"{{{{- with .Values.{value} }}}}\n"
+        '{{- if not (kindIs "slice" .) }}\n'
+        f'{{{{- fail "{value} must be a list of {what}" }}}}\n'
+        "{{- end }}\n"
+        f"{{{{- toYaml . | nindent {indent} }}}}\n"
+        "{{- end }}\n"
+    )
+
+
+ADMIN_PEERS = _list_of("coordinator.adminClients", "NetworkPolicy peers", 4)
 
 # coordinator.egressProfiles: the ConfigMap (hand-written template coordinator-egress-profiles.yaml) mounted as a DIRECTORY, never
 # subPath (a subPath mount never sees the kubelet's updates of the file), and the variable that names the file.
@@ -302,8 +314,8 @@ EGRESS_VOLUME = (
 )
 # coordinator.extraVolumeMounts / coordinator.extraVolumes: operator files mounted into the coordinator, verbatim, after the chart's own
 # (and after the egress profiles mount and volume).
-COORD_MOUNTS = EGRESS_MOUNT + "{{- with .Values.coordinator.extraVolumeMounts }}\n{{- toYaml . | nindent 8 }}\n{{- end }}\n"
-COORD_VOLUMES = EGRESS_VOLUME + "{{- with .Values.coordinator.extraVolumes }}\n{{- toYaml . | nindent 6 }}\n{{- end }}\n"
+COORD_MOUNTS = EGRESS_MOUNT + _list_of("coordinator.extraVolumeMounts", "volumeMount objects", 8)
+COORD_VOLUMES = EGRESS_VOLUME + _list_of("coordinator.extraVolumes", "volume objects", 6)
 
 
 def _row(name, pattern, repl, count, kind=None, flags=re.M):

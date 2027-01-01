@@ -458,6 +458,9 @@ spec:
           readOnly: true
 {{- end }}
 {{- with .Values.coordinator.extraVolumeMounts }}
+{{- if not (kindIs "slice" .) }}
+{{- fail "coordinator.extraVolumeMounts must be a list of volumeMount objects" }}
+{{- end }}
 {{- toYaml . | nindent 8 }}
 {{- end }}
       dnsConfig:
@@ -502,6 +505,9 @@ spec:
         name: egress-profiles
 {{- end }}
 {{- with .Values.coordinator.extraVolumes }}
+{{- if not (kindIs "slice" .) }}
+{{- fail "coordinator.extraVolumes must be a list of volume objects" }}
+{{- end }}
 {{- toYaml . | nindent 6 }}
 {{- end }}
 ---
