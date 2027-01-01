@@ -103,6 +103,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - CI: `.github/workflows/images.yml` builds the core images (`kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator`, the targets `scripts/release.sh` builds) and smoke-checks them on every pull request and push. A push to main publishes `ghcr.io/<owner>/kubeclaw-<name>:main` and `:sha-<12 hex>`; a tag `vX.Y.Z` publishes `:X.Y.Z` when it matches the chart's `appVersion` and that tag is not already in the registry. The steps are `scripts/ci-images.sh` (self-test `scripts/tests/ci_images_test.sh`, run by `scripts/ci.sh docs`). `e2e/images.Dockerfile` takes an optional build argument `CARGO_BUILD_JOBS` that caps the parallel compiler jobs (the workflow passes 4).
 - Operator change (metrics): the histogram `kubeclaw_tool_call_seconds{source,capability,outcome}` times every tool call of a turn or an agent run.
 - Admin/API: the run objects of `GET /v1/agent-runs/:id`, `GET /v1/tool-calls/:id` and the capability gateway's run view (get and list) gain `last_approval` (`{id, outcome, decided_at}` or `null`: the run's most recent approval request that is no longer pending); SDK `RunView::last_approval`. The delegate's view omits it.
+- Admin/API: `GET /v1/tool-calls/:id` gains `job_name`, the Kubernetes Job the call ran in (or `null`).
 
 ### Changed
 

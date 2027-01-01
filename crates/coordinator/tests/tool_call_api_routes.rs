@@ -515,8 +515,8 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
         )
     );
     assert_eq!(
-        (r.body["result"].clone(), r.body["is_error"].clone()),
-        (Value::Null, Value::Null)
+        (r.body["result"].clone(), r.body["is_error"].clone(), r.body["job_name"].clone()),
+        (Value::Null, Value::Null, Value::Null)
     );
 
     execute(&w.deps).await;
@@ -538,6 +538,16 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
         "{}",
         got.body
     );
+    // The view names the Job the call ran in: the name derived from the call's one registration.
+    let (job_id, tool, turn_id): (Uuid, String, String) =
+        sqlx::query_as("SELECT job_id, tool, turn_id FROM egress_workload WHERE agent_run_id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    let job_name = kubeclaw_coordinator::jobs::k8s::tool_job_name(&tool, &turn_id, job_id);
+    assert!(job_name.starts_with("kubeclaw-tool-plain-"), "{job_name}");
+    assert_eq!(got.body["job_name"], json!(job_name), "{}", got.body);
     // No request reached a model, and the tool ran exactly once.
     assert_eq!(*w.llm.requests.lock().unwrap(), 0, "a model was asked");
     let (profile, model, tool_calls): (String, Option<String>, i32) =
@@ -701,6 +711,7 @@ async fn a_gated_tool_parks_the_call_when_approvals_were_asked_and_a_cancel_ends
     .expect("the call never parked");
     assert!(parked["pending_approval_id"].is_string(), "{parked}");
     assert!(parked["last_approval"].is_null(), "nothing decided yet: {parked}");
+    assert!(parked["job_name"].is_null(), "no Job before the decision: {parked}");
     assert_eq!(
         (
             parked["result"].clone(),

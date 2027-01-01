@@ -2683,6 +2683,7 @@ const TOOL_FULL_EXTRA: &[&str] = &[
     "arguments",
     "pending_approval_id",
     "last_approval",
+    "job_name",
     "is_error",
     "result",
     "truncated",

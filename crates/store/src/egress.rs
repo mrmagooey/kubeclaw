@@ -232,6 +232,21 @@ pub enum JobLiveness {
 }
 
 /// The liveness of a Job id. A stored address that does not parse is an error, never a silent `None`.
+/// The newest tool Job registered for agent run `run` of `principal` (the principal bounds the read through its index): `(job_id,
+/// tool, turn_id)`, from which the Job's name is derived. `None` before the first registration, for a run that never reached a Job,
+/// and once retention or an erase removed the row.
+pub async fn job_of_run(pool: &PgPool, run: Uuid, principal: Uuid) -> anyhow::Result<Option<(Uuid, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT job_id, tool, turn_id FROM egress_workload \
+          WHERE principal = $2 AND agent_run_id = $1 AND tool IS NOT NULL AND turn_id IS NOT NULL \
+          ORDER BY created_at DESC, job_id DESC LIMIT 1",
+    )
+    .bind(run)
+    .bind(principal)
+    .fetch_optional(pool)
+    .await?)
+}
+
 pub async fn job_liveness(pool: &PgPool, job_id: Uuid) -> anyhow::Result<JobLiveness> {
     let row: Option<(bool, Option<String>)> = sqlx::query_as(
         "SELECT ended_at IS NOT NULL, host(pod_ip) FROM egress_workload WHERE job_id = $1",

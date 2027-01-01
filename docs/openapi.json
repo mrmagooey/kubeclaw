@@ -11002,6 +11002,16 @@
               }
             ]
           },
+          "job_name": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "enum": [
               "agent_run",
@@ -11114,6 +11124,7 @@
           "arguments",
           "pending_approval_id",
           "last_approval",
+          "job_name",
           "is_error",
           "result",
           "truncated"

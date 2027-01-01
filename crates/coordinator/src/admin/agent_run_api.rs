@@ -377,6 +377,7 @@ pub(crate) async fn run_view(
         source,
         pending,
         last_approval,
+        job_name: _,
     } = run_result(state, run).await?;
     v.insert("pending_approval_id".into(), json!(pending));
     v.insert("last_approval".into(), super::run_view::last_approval_json(last_approval.as_ref()));
@@ -394,6 +395,8 @@ pub(crate) struct RunResult {
     pub pending: Option<Uuid>,
     /// The run's most recent approval request that is no longer pending (`None` for a run that cannot park).
     pub last_approval: Option<kubeclaw_store::approval_request::LastApproval>,
+    /// A direct tool call's Kubernetes Job (`None` for an agent run, before dispatch, and after the registration was pruned).
+    pub job_name: Option<String>,
 }
 
 async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, AdminError> {
@@ -410,6 +413,14 @@ async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, Admin
             .await
             .map_err(internal)?
             .remove(&r.id)
+    } else {
+        None
+    };
+    let job_name = if super::run_view::kind(r) == "tool_call" {
+        kubeclaw_store::egress::job_of_run(&state.pool, r.id, r.principal)
+            .await
+            .map_err(internal)?
+            .map(|(job, tool, turn)| crate::jobs::k8s::tool_job_name(&tool, &turn, job))
     } else {
         None
     };
@@ -431,6 +442,7 @@ async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, Admin
         source,
         pending,
         last_approval,
+        job_name,
     })
 }
 

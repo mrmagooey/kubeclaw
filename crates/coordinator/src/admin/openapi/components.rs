@@ -645,6 +645,7 @@ fn build_schemas() -> Map<String, Value> {
                 ("arguments", any()),
                 ("pending_approval_id", nullable(uuid())),
                 ("last_approval", last_approval()),
+                ("job_name", nullable(string())),
                 ("is_error", nullable(boolean())),
                 ("result", nullable(string())),
                 ("truncated", boolean()),
