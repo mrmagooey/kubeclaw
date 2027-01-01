@@ -2445,3 +2445,21 @@ fn the_flow_reader_namespace_counts_as_the_harness_s_own() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(sb.log().contains("minikube delete"), "{}", sb.log());
 }
+
+#[test]
+fn the_flow_reader_counts_as_preinstalled_only_when_the_knob_is_on_and_it_is_whole() {
+    for (knob, ds, env, want) in [
+        (None, true, true, true),
+        (Some("1"), true, true, true),
+        (Some(""), true, true, true),
+        (Some("0"), true, true, false),
+        (Some("1"), false, true, false),
+        (Some("1"), true, false, false),
+        (None, false, false, false),
+    ] {
+        assert_eq!(support::reader_preinstalled(knob, ds, env), want, "{knob:?} ds={ds} env={env}");
+    }
+    // egress_cni restores to the layered overlay when the knob is on (the reader stays), and to the bare one with the deletes when off.
+    let cni = std::fs::read_to_string(e2e_root().join("tests/egress_cni.rs")).unwrap();
+    assert!(cni.contains("layer_of(self.overlay)") && cni.contains("render(self.overlay)") && cni.contains("keep_reader"), "egress_cni restore paths");
+}

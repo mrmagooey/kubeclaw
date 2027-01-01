@@ -153,34 +153,44 @@ impl ReaderComponent {
                 errors.push(format!("{what}: {e:#}"));
             }
         };
-        step(
-            "delete the reader namespace",
-            kubectl(&[
-                "delete",
-                "namespace",
-                READER_NS,
-                "--ignore-not-found",
-                "--wait=true",
-            ])
-            .map(drop),
-        );
-        for kind in ["role", "rolebinding"] {
+        // The knob is on and the reader was absent: converge to the LAYERED overlay (reader kept). With the knob off: the bare
+        // overlay, and the reader's namespace, Role and RoleBinding go.
+        let keep_reader = layer_of(self.overlay).is_ok_and(|l| l != self.overlay);
+        if !keep_reader {
             step(
-                &format!("delete the {kind}"),
+                "delete the reader namespace",
                 kubectl(&[
-                    "-n",
-                    NAMESPACE,
                     "delete",
-                    kind,
-                    "kubeclaw-flow-reader",
+                    "namespace",
+                    READER_NS,
                     "--ignore-not-found",
+                    "--wait=true",
                 ])
                 .map(drop),
             );
+            for kind in ["role", "rolebinding"] {
+                step(
+                    &format!("delete the {kind}"),
+                    kubectl(&[
+                        "-n",
+                        NAMESPACE,
+                        "delete",
+                        kind,
+                        "kubeclaw-flow-reader",
+                        "--ignore-not-found",
+                    ])
+                    .map(drop),
+                );
+            }
         }
         step(
             "re-apply the profile overlay",
-            render(self.overlay).and_then(|y| apply_rendered(&y)),
+            if keep_reader {
+                layer_of(self.overlay).and_then(|l| render(&l))
+            } else {
+                render(self.overlay)
+            }
+            .and_then(|y| apply_rendered(&y)),
         );
         step("wait for the coordinator rollout", wait_coordinator());
         ensure!(errors.is_empty(), "{}", errors.join("; "));

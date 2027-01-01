@@ -132,9 +132,26 @@ pub fn layer_of(overlay: &str) -> Result<String> {
     layer_dir_for(overlay, std::env::var("KUBECLAW_E2E_HUBBLE").ok().as_deref())
 }
 
-/// True when the flow reader DaemonSet exists (the e2e layer applied it, or `KUBECLAW_E2E_HUBBLE=0` and nothing did).
+/// Whether the cluster already carries a WORKING flow reader: never with `KUBECLAW_E2E_HUBBLE=0` (the old apply-and-clean path must
+/// run, so a reader left by a failed run is removed), otherwise the DaemonSet exists and the coordinator carries the reader's env.
+pub fn reader_preinstalled(hubble: Option<&str>, ds_exists: bool, coordinator_has_env: bool) -> bool {
+    hubble.filter(|v| !v.is_empty()).unwrap_or("1") != "0" && ds_exists && coordinator_has_env
+}
+
+/// [`reader_preinstalled`] read from the environment and the live cluster.
 pub fn flow_reader_installed() -> bool {
-    kubectl(&["-n", "kubeclaw-flow-reader", "get", "ds", "kubeclaw-flow-reader", "-o", "name"]).is_ok()
+    let ds = kubectl(&["-n", "kubeclaw-flow-reader", "get", "ds", "kubeclaw-flow-reader", "-o", "name"]).is_ok();
+    let env = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_FLOW_READER_SERVICE_ACCOUNT\")].name}",
+    ])
+    .map(|o| !o.trim().is_empty())
+    .unwrap_or(false);
+    reader_preinstalled(std::env::var("KUBECLAW_E2E_HUBBLE").ok().as_deref(), ds, env)
 }
 
 /// The probe Job the credential-position style tests run: a workload-labelled pod in the e2e namespace that mounts the minted
