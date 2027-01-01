@@ -315,4 +315,10 @@ fn manifests_pin_the_bindings_the_policy_selector_and_the_coordinator_wiring() {
     ] {
         assert!(kust.contains(needle), "kustomization.yaml lost: {needle}");
     }
+    // The file is reloaded on change: the ConfigMap must be mounted as a directory. A `subPath` mount never updates.
+    let patch_start = kust.find("name: KUBECLAW_EGRESS_PROFILES_PATH").unwrap();
+    let patch = &kust[patch_start..];
+    let patch = &patch[..patch.find("name: kubeclaw-egress-profiles").unwrap()];
+    assert!(patch.contains("mountPath: /etc/kubeclaw/egress-profiles\n"), "the profiles directory is mounted: {patch}");
+    assert!(!patch.contains("subPath"), "a subPath mount never sees a ConfigMap update: {patch}");
 }

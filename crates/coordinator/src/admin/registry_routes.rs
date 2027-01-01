@@ -447,7 +447,8 @@ pub async fn put_tool_route(
     warnings.extend(validation::egress_profile_warnings(
         &manifest.name,
         &manifest.image,
-        &state.egress_profiles,
+        manifest.network,
+        &state.egress_profiles.snapshot(),
     ));
     warnings.extend(validation::llm_credential_warnings("tool", &manifest.name, &manifest.credentials, &state.llm_credential_ids));
     let stored = registry::get_tool(&state.pool, &manifest.name)

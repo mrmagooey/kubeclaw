@@ -32,6 +32,7 @@ fn tool(requires_approval: bool, parallel_safe: bool) -> ToolManifest {
         user_services: false,
         exec: None,
         volumes: vec![],
+        network: None,
     }
 }
 

@@ -337,10 +337,12 @@ async fn run_tools_never_widen_beyond_parent() {
 async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
     let w = world_with(vec![], vec![tool("search"), tool("approve_me")], vec![Arc::new(Ping)]).await;
     let img = |n: &str| format!("registry.example/{n}@sha256:{}", "0".repeat(64));
-    for name in ["plain", "gated", "bound_gated", "bound_ok", "mismatch"] {
+    for name in ["plain", "gated", "bound_gated", "bound_ok", "mismatch", "needs_profile"] {
         insert_tool(&w.pool, name).await;
     }
     sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'gated'").execute(&w.pool).await.unwrap();
+    // Declares network: profile: unbound `needs_profile` is refused on every call, bound `bound_ok` is normal.
+    sqlx::query("UPDATE tool_manifest SET network = 'profile' WHERE name IN ('needs_profile', 'bound_ok')").execute(&w.pool).await.unwrap();
     common::insert_background_tool(&w.pool, "bg", 60, json!([])).await;
     seed_capability(&w.pool, "rag", "http://rag.test/mcp", &[]).await;
     sqlx::query("UPDATE capability_manifest SET approval_tools = '[\"approve_me\"]'::jsonb WHERE name = 'rag'").execute(&w.pool).await.unwrap();
@@ -355,12 +357,12 @@ async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
         )
         .unwrap(),
     ));
-    for resource in ["tool:plain", "tool:gated", "tool:bound_gated", "tool:bound_ok", "tool:mismatch", "tool:bg", "tool:kubeclaw/ping", "capability:rag"] {
+    for resource in ["tool:plain", "tool:gated", "tool:bound_gated", "tool:bound_ok", "tool:mismatch", "tool:needs_profile", "tool:bg", "tool:kubeclaw/ping", "capability:rag"] {
         grant(&w, resource).await;
     }
     grant_agents(&w).await;
     let v = visible(&w, &ctx(&w).await).await;
-    for expected in ["plain", "gated", "bg", "kubeclaw/ping", RUN, START, "rag__search", "rag__approve_me"] {
+    for expected in ["plain", "gated", "bg", "needs_profile", "kubeclaw/ping", RUN, START, "rag__search", "rag__approve_me"] {
         by_name(&v, expected); // the parent sees every one of them: the filter below is the only thing that removes them
     }
 
@@ -371,8 +373,8 @@ async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
         got,
         ["bound_ok", "plain", "rag__search"],
         "kept: a plain tool, a tool bound to a lax egress profile, an ungated capability tool. Dropped: the built-in, both agent tools, the \
-         approval-flagged registry tool, the background tool, the strict-profile tool, the image-mismatch tool and the capability tool \
-         in approval_tools"
+         approval-flagged registry tool, the background tool, the strict-profile tool, the image-mismatch tool, the tool declaring \
+         network: profile with no binding and the capability tool in approval_tools"
     );
 
     // Item forms: exact name, and `<cap>__*` for capability tools only.
@@ -384,14 +386,14 @@ async fn effective_tools_drop_builtins_gated_background_and_egress_gated() {
 
     // P2: where an approval is reachable (a foreground run under a user) the approval-gated tools stay: the flagged registry tool, the
     // capability tool in approval_tools and the strict-profile tool. Everything else is dropped as before: the built-in, both agent tools,
-    // the background tool and the image-mismatch tool.
+    // the background tool, the image-mismatch tool and the unbound declaring tool.
     let mut got = effective_tools(&v, w.jobs.as_ref(), &all, EffectiveRules { approval_reachable: true, ..EffectiveRules::default() });
     got.sort();
     assert_eq!(got, ["bound_gated", "bound_ok", "gated", "plain", "rag__approve_me", "rag__search"]);
     assert_eq!(
-        effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch"], AgentMode::Both), EffectiveRules { approval_reachable: true, ..EffectiveRules::default() }),
+        effective_tools(&v, w.jobs.as_ref(), &profile("named", &["gated", "bg", "kubeclaw/ping", RUN, "mismatch", "needs_profile"], AgentMode::Both), EffectiveRules { approval_reachable: true, ..EffectiveRules::default() }),
         ["gated"],
-        "a named built-in, agent, background or mismatched tool is still excluded"
+        "a named built-in, agent, background, mismatched or unbound declaring tool is still excluded"
     );
 }
 

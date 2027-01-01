@@ -814,7 +814,9 @@ fn operator_tool_call_keys(
         })
         .cloned()
         .collect();
-    k.insert("tool".to_string());
+    for key in ["tool", "bound_task", "subject"] {
+        k.insert(key.to_string());
+    }
     k
 }
 
@@ -2684,7 +2686,8 @@ const AGENT_FULL_EXTRA: &[&str] = &[
     "result",
     "result_source",
 ];
-const TOOL_LIST_EXTRA: &[&str] = &["tool"];
+/// A direct tool call's own keys; `bound_task` and `subject` are `null` for an unbound call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md).
+const TOOL_LIST_EXTRA: &[&str] = &["tool", "bound_task", "subject"];
 const TOOL_FULL_EXTRA: &[&str] = &[
     "arguments",
     "pending_approval_id",

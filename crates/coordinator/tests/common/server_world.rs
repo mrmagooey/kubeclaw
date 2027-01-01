@@ -96,7 +96,7 @@ pub async fn wiring_with_llm(
             early_health: None,
             catalog,
             keyring: KeyRing::generate("k1"),
-            egress_profiles: Arc::new(kubeclaw_coordinator::egress::EgressProfiles::default()),
+            egress_profiles: Default::default(),
         },
         Externals {
             jobs: Arc::new(FakeJobRunner::new(HashMap::new())),

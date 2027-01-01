@@ -122,6 +122,35 @@ async fn early_refusal(
     None
 }
 
+/// The posture part of a profile pod's warm fingerprint (`scope::warm_fingerprint`): the bound profile's posture. A gate that is not
+/// `Bound` never reaches a warm start (admission refuses it); it yields a marker no row carries.
+pub(super) fn profile_posture(gate: &crate::egress::EgressGate) -> &str {
+    gate.posture().unwrap_or("-")
+}
+
+/// A `network: profile` pod's egress gate now, checked against the gate the call was admitted under (`None` = no comparison): a reload
+/// in between refuses the call with `egress::changed_message`, before any claim or pod. `Ok(None)` for the other networks.
+fn profile_gate(
+    deps: &TurnDeps,
+    entry: &SandboxEntry,
+    admitted: Option<&crate::egress::EgressGate>,
+) -> Result<Option<crate::egress::EgressGate>, String> {
+    if entry.network != crate::jobs::SandboxNetwork::Profile {
+        return Ok(None);
+    }
+    let now = deps
+        .jobs
+        .egress_gate(&entry.job_row("/", entry.limits.timeout_seconds));
+    match admitted {
+        Some(a) if *a != now => {
+            let key = format!("sandbox:{}", entry.name);
+            tracing::warn!(sandbox = %entry.name, "egress profile changed between admission and the warm dispatch: sandbox call refused");
+            Err(crate::egress::changed_message(&key))
+        }
+        _ => Ok(Some(now)),
+    }
+}
+
 /// The warm dispatch of an admitted call (the sandbox row was re-checked and the call prepared by `dispatch_sandbox`). `pre` is the row id
 /// admission recorded when the `first_use` gate was skipped.
 pub(super) async fn dispatch(
@@ -130,6 +159,7 @@ pub(super) async fn dispatch(
     entry: &SandboxEntry,
     prepared: &Prepared,
     pre: Option<Uuid>,
+    admitted: Option<&crate::egress::EgressGate>,
     scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     let Some(warm) = entry.warm else {
@@ -149,10 +179,14 @@ pub(super) async fn dispatch(
     let lease = deps.background.agent_lease();
     let settings = deps.turn_control.sandbox_warm_settings();
     let argv0 = prepared.argv[0].as_str();
+    let egress = match profile_gate(deps, entry, admitted) {
+        Ok(g) => g,
+        Err(text) => return refuse("refused", failure::FailureCode::ToolUnavailable, &text),
+    };
     let fingerprint = scope::warm_fingerprint(
         entry.fingerprint(),
         scope,
-        entry.network == crate::jobs::SandboxNetwork::Profile,
+        egress.as_ref().map(profile_posture),
     );
     let (principal, conversation) = (ctx.principal.0, ctx.conversation.0);
     let call_timeout = Duration::from_secs(u64::from(sandbox::job_timeout_seconds(prepared)));
@@ -234,6 +268,7 @@ pub(super) async fn dispatch(
                     me,
                     lease,
                     scope,
+                    egress.as_ref(),
                 )
                 .await
                 {
@@ -558,6 +593,7 @@ async fn start(
     me: Uuid,
     lease: Duration,
     scope: &kubeclaw_broker::ScopeClaim,
+    egress: Option<&crate::egress::EgressGate>,
 ) -> Start {
     let refused = |outcome: &'static str, code: failure::FailureCode, text: &str| {
         sandbox::record(&entry.name, outcome);
@@ -627,6 +663,9 @@ async fn start(
         work: warm_volumes::work_source(&mounts),
         mounts,
         scope: scope.clone(),
+        // The gate dispatch checked (profile_gate); the runner refuses the pod if a reload changed it since, so the pod's fingerprint
+        // posture matches its labels.
+        egress_admitted: egress.cloned(),
     };
     let fail = |text: &'static str| start_failed(deps, entry, &row, text);
     if let Err(e) = deps.jobs.warm_start(&pod).await {
@@ -814,6 +853,7 @@ mod dispatch_tests {
                 &profile_entry("conversation"),
                 &prepared(),
                 None,
+                None,
                 &claim(),
             )
             .await
@@ -840,5 +880,53 @@ mod dispatch_tests {
                 "gate {gate}: no pod"
             );
         }
+    }
+
+    /// Admission/spawn consistency for a warm profile pod: a call admitted under another gate than the one the profiles resolve now (a reload in between) is
+    /// refused with the changed text before any row or pod.
+    #[tokio::test]
+    async fn dispatch_refuses_a_profile_call_whose_gate_changed_since_admission() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+        let ring = KeyRing::generate("k1");
+        let mut d = deps(&pool, &ring);
+        let fake = Arc::new(crate::jobs::FakeJobRunner::new(Default::default()));
+        let entry = profile_entry("conversation");
+        fake.set_egress_profiles(Arc::new(
+            crate::egress::EgressProfiles::parse(
+                &serde_json::json!({"profiles": [{"name": "scan", "tools": [{"name": "sandbox:box", "image": entry.image}]}]})
+                    .to_string(),
+            )
+            .unwrap(),
+        ));
+        d.jobs = fake.clone();
+        let stale = crate::egress::EgressGate::Bound {
+            profile: "scan".into(),
+            requires_approval: true,
+            posture: "x".into(),
+        };
+        let out = dispatch(
+            &d,
+            &ctx_for(Uuid::new_v4()),
+            &entry,
+            &prepared(),
+            None,
+            Some(&stale),
+            &ScopeClaim::Unscoped,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.failure, Some(failure::FailureCode::ToolUnavailable));
+        assert_eq!(
+            out.result["content"][0]["text"],
+            "the operator's egress profile for 'sandbox:box' changed while this call was being started; call the tool again"
+        );
+        assert_eq!((fake.warm_starts(), fake.warm_execs()), (0, 0), "no pod");
+        // The unchanged gate passes this check (the call then reaches the store, which this test does not have).
+        let now = crate::jobs::JobRunner::egress_gate(
+            fake.as_ref(),
+            &entry.job_row("/", entry.limits.timeout_seconds),
+        );
+        assert_eq!(profile_gate(&d, &entry, Some(&now)), Ok(Some(now.clone())));
+        assert_eq!(profile_gate(&d, &entry, None), Ok(Some(now)));
     }
 }

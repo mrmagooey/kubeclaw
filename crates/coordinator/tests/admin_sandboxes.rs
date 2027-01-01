@@ -602,6 +602,28 @@ async fn a_sandbox_egress_binding_with_another_image_warns() {
     assert_eq!(v["warnings"], serde_json::json!([]));
 }
 
+/// A sandbox binding listing several images (a rollout overlap) is silent for any listed image and names every image otherwise.
+#[tokio::test]
+async fn a_sandbox_images_binding_warns_only_for_an_unlisted_image() {
+    let old = format!("ghcr.io/kubeclaw/old@sha256:{REAL_DIGEST}");
+    let profiles = kubeclaw_coordinator::egress::EgressProfiles::parse(
+        &serde_json::json!({"profiles": [{"name": "scan", "tools": [{"name": "sandbox:box", "images": [old, image()]}]}]}).to_string(),
+    )
+    .unwrap();
+    let f = Fixture::with(catalog_with(&[]), profiles).await;
+    let mut b = box_json("box");
+    b["network"] = "profile".into();
+    let (_, v) = f.put("box", &b).await;
+    assert_eq!(v["warnings"], serde_json::json!([]), "the second listed image");
+    b["image"] = format!("ghcr.io/kubeclaw/other@sha256:{REAL_DIGEST}").into();
+    let (_, v) = f.put("box", &b).await;
+    let w = v["warnings"].as_array().unwrap();
+    assert_eq!(w.len(), 1, "{v}");
+    let w = w[0].as_str().unwrap();
+    assert!(w.contains(&format!("with images '{old}', '{}'; this", image())), "{w}");
+    assert!(w.contains("a running coordinator picks it up within about a minute"), "{w}");
+}
+
 #[tokio::test]
 async fn admin_sandboxes_gates_every_route_and_is_not_invoke_sandbox() {
     let f = Fixture::new().await;

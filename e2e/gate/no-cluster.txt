@@ -110,3 +110,4 @@ docs_hook_scope_own_runs
 docs_tool_result_ids_round_trip
 docs_tool_result_filtered_flag
 docs_run_file_export
+docs_task_bound_tool_calls

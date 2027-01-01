@@ -320,3 +320,53 @@ async fn an_erased_user_in_the_audit_rows_is_the_unresolved_form() {
         "{text}"
     );
 }
+
+/// docs/specs/2027-01-01-v2-task-bound-tool-calls.md D1: an operator sees the bound task of a task-bound call with its id and the
+/// subject as a full user reference (with the username); an unbound call carries both keys as `null`.
+#[tokio::test]
+async fn an_operator_sees_the_bound_task_and_the_subject_of_a_bound_call() {
+    let aw = activity_world::world().await;
+    user(&aw, "kim", "", "").await;
+    user(&aw, "sam", "", "").await;
+    let bound = seed_call(&aw.w.pool, "kim", false, true).await;
+    let unbound = seed_call(&aw.w.pool, "kim", false, true).await;
+    let sam = dh::uid(&aw.w.pool, "sam").await;
+    let task = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE agent_run SET subject_principal = $2, bound_task_id = $3, bound_task_capability = 'echo', \
+            bound_task_external_id = 'Eng-1' WHERE id = $1",
+    )
+    .bind(bound)
+    .bind(sam)
+    .bind(task)
+    .execute(&aw.w.pool)
+    .await
+    .unwrap();
+    let root = user(&aw, "root-bt", "admin", "admin:*").await;
+    let (status, v, text) = call(&aw, "GET", &root, &format!("/admin/agent-runs/{bound}")).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        v["bound_task"],
+        json!({"id": task, "capability": "echo", "external_id": "Eng-1"})
+    );
+    assert_eq!(
+        (v["subject"]["id"].clone(), v["subject"]["username"].clone()),
+        (json!(sam), json!("sam"))
+    );
+    let (status, v, text) = call(&aw, "GET", &root, "/admin/agent-runs?user=kim").await;
+    assert_eq!(status, 200, "{text}");
+    let items = v["items"].as_array().unwrap();
+    let find = |id: Uuid| {
+        items
+            .iter()
+            .find(|i| i["id"] == id.to_string())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find(bound)["subject"]["username"], "sam");
+    let plain = find(unbound);
+    assert_eq!(
+        (plain["bound_task"].clone(), plain["subject"].clone()),
+        (Value::Null, Value::Null)
+    );
+}

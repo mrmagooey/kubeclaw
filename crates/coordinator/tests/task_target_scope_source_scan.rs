@@ -1,5 +1,7 @@
 //! Source scan for the target-scope choke point (docs/specs/2026-12-24-v2-task-target-scope.md TS8): every production `NewTask`
-//! constructor passes `scope_from`, only the API-key start passes `None`, and the copy never reads `parent_task_id`.
+//! constructor passes `scope_from`, only the API-key start may pass no scope task (the bound task of a task-bound direct tool call,
+//! docs/specs/2027-01-01-v2-task-bound-tool-calls.md, else none), no constructor passes a bare `None`, and the copy never reads
+//! `parent_task_id`.
 use std::path::{Path, PathBuf};
 
 fn src_root() -> PathBuf {
@@ -50,7 +52,7 @@ fn literals(src: &str) -> Vec<&str> {
 }
 
 #[test]
-fn scope_from_none_only_for_the_api_key_start() {
+fn no_constructor_passes_a_bare_none_and_the_api_key_start_passes_the_bound_task() {
     let mut files = Vec::new();
     rust_files(&src_root(), &mut files);
     let mut seen: Vec<(String, bool)> = Vec::new();
@@ -72,10 +74,11 @@ fn scope_from_none_only_for_the_api_key_start() {
             let none = lit.contains("scope_from: None");
             let name = f.file_name().unwrap().to_string_lossy().into_owned();
             // The exact expression each constructor passes: the locked parent for a capability-started run, the call's scope task for
-            // the model-started ones, nothing only for the API-key start. A different expression is a different scope source.
+            // the model-started ones, the bound task (or nothing) for the API-key start. A different expression is a different scope
+            // source.
             let want = match name.as_str() {
                 "capability_bg.rs" => "scope_from: Some(parent.id.0),",
-                "api.rs" => "scope_from: None,",
+                "api.rs" => "scope_from: bound.as_ref().map(|b| b.task),",
                 "create.rs" | "background.rs" | "mod.rs" => "scope_from: ctx.scope_task(),",
                 other => panic!("an unexpected NewTask constructor in {other}"),
             };
@@ -86,8 +89,7 @@ fn scope_from_none_only_for_the_api_key_start() {
     }
     assert_eq!(seen.len(), 5, "the five production constructors: {seen:?}");
     let nones: Vec<_> = seen.iter().filter(|(_, n)| *n).collect();
-    assert_eq!(nones.len(), 1, "{seen:?}");
-    assert_eq!(nones[0].0, "api.rs", "{seen:?}");
+    assert!(nones.is_empty(), "{seen:?}");
 }
 
 #[test]

@@ -41,7 +41,14 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "`baseline` only permits adding",
             "needs the namespace at Pod Security Admission `privileged`",
             "sets no PSA labels",
-            "edit the ConfigMap and restart the coordinator",
+            "keeps the last valid version",
+            "**a `subPath` mount never updates**",
+            "`images`",
+            "`kubeclaw_egress_profile_file_rejected`",
+            "`kubeclaw_egress_profile_reloads_total{result=\"rejected\"}`",
+            "Add the new digest next to the old one in the binding's `images`",
+            "changed while this call was being started",
+            "edit or delete your NetworkPolicy",
             "fail until",
             "in-flight Jobs run to their deadline",
             "not digest-pinned",
@@ -57,9 +64,29 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "8 MiB",
             "`tool output too large`",
             "scheduled",
+            "### Tools that declare `network: \"profile\"`",
+            "has network: profile but no egress profile binds it; the operator must bind it before the tool can run",
+            "network is profile but no egress profile binds tool '<name>'; calls will be refused until one does",
+            "declares network: profile but no egress profile binds it; its calls are refused until one does",
+            "or refused when the tool declares `network: \"profile\"`",
+            "`0134_tool_network.sql`",
         ],
     );
     assert_mentions("INSTALL.md (env table)", &doc, &["| `KUBECLAW_EGRESS_PROFILES_PATH` | unset |"]);
+}
+
+#[test]
+fn project_state_carries_the_egress_profile_reload_risks() {
+    let doc = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "PROJECT-STATE.md (risks 629 to 631)",
+        &doc,
+        &[
+            "629. **A narrowed or removed egress profile binding does not stop pods already running (egress profile reload).**",
+            "630. **Replicas apply a changed profiles file at different moments (egress profile reload).**",
+            "631. **Every image listed in a binding gets the profile (egress profile reload).**",
+        ],
+    );
 }
 
 #[test]
@@ -82,7 +109,19 @@ fn the_tool_author_guide_has_the_raw_network_section_with_the_nmap_walkthrough()
             "no partial result",
             "`requires_approval`",
             "tell the operator which profile settings the tool needs",
+            "`\"network\": \"profile\"`",
+            "has network: profile but no egress profile binds it",
         ],
+    );
+    assert_mentions(
+        "tool-author-guide.md (section 2)",
+        section("tool-author-guide.md", &doc, "## 2. The manifest"),
+        &["| `network` | `\"profile\"` | no | absent |"],
+    );
+    assert_mentions(
+        "tool-author-guide.md (section 12)",
+        section("tool-author-guide.md", &doc, "## 12. Failures: what the model sees and what the user is told"),
+        &["has network: profile but no egress profile binds it; ...`"],
     );
 }
 
@@ -159,5 +198,31 @@ fn changelog_and_project_state_record_the_feature_and_its_risks() {
             "tag bindings",
             "unsupported",
         ],
+    );
+}
+
+#[test]
+fn the_declared_profile_requirement_is_in_the_spec_the_admin_api_and_the_changelog() {
+    let spec = read_norm("docs/specs/2026-10-26-v2-egress-profiles.md");
+    assert_mentions(
+        "egress profiles spec",
+        &spec,
+        &[
+            "## Amendment (2027-01-01, declared profile requirement)",
+            "It declares a requirement only",
+            "a manifest may declare that the tool needs a binding; that still cannot request or move one",
+        ],
+    );
+    let api = read_norm("docs/ADMIN-API.md");
+    assert_mentions(
+        "ADMIN-API.md (PUT tool)",
+        &api,
+        &["The optional `network` (only `\"profile\"`; any other value is refused with `400`)"],
+    );
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions(
+        "CHANGELOG.md",
+        &changelog,
+        &["- Tool manifests: optional `network: \"profile\"` declares that the tool needs an operator egress profile"],
     );
 }

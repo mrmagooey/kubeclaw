@@ -161,7 +161,7 @@ async fn erase_principal_rows_once(
     // injection serialises against this erase instead of deadlocking with the group/task locks below.
     sqlx::query(
         "SELECT id FROM conversation WHERE id IN (SELECT conversation_id FROM task WHERE principal = $1 \
-                                                  UNION SELECT conversation_id FROM task_group WHERE principal = $1) \
+                                                  UNION SELECT conversation_id FROM task_group WHERE principal = $1 UNION SELECT conversation_id FROM agent_run WHERE subject_principal = $1) \
          ORDER BY id FOR UPDATE",
     )
     .bind(user)
@@ -173,17 +173,13 @@ async fn erase_principal_rows_once(
     lock_running_tasks_parents_first(&mut tx, user).await?;
     let tasks_cancelled = sqlx::query(
         "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:principal_erased', \
-                cancel_reason = 'cancelled' WHERE principal = $1 AND status = 'running'",
+                cancel_reason = 'cancelled' WHERE (principal = $1 OR id IN (SELECT task_id FROM agent_run WHERE subject_principal = $1)) AND status = 'running'",
     )
     .bind(user)
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let mut c = PrincipalEraseCounts {
-        tasks_cancelled,
-        task_groups_removed,
-        ..Default::default()
-    };
+    let mut c = PrincipalEraseCounts { tasks_cancelled, task_groups_removed, ..Default::default() };
     sqlx::query("DELETE FROM task_output_chunk WHERE task_id IN (SELECT id FROM task WHERE principal = $1)")
         .bind(user)
         .execute(&mut *tx)
@@ -193,7 +189,7 @@ async fn erase_principal_rows_once(
                 result_preview = CASE WHEN result_preview IS NULL THEN NULL ELSE '[erased]' END, \
                 result_content = NULL, progress_note = NULL, cancel_note = NULL, output_sha256 = NULL, output_size = NULL, \
                 output_staged = 0, conversation_ref = 'erased:principal' \
-         WHERE principal = $1 AND (description <> '[erased]' OR result_content IS NOT NULL OR progress_note IS NOT NULL OR cancel_note IS NOT NULL OR output_sha256 IS NOT NULL OR output_staged > 0 \
+         WHERE (principal = $1 OR id IN (SELECT task_id FROM agent_run WHERE subject_principal = $1)) AND (description <> '[erased]' OR result_content IS NOT NULL OR progress_note IS NOT NULL OR cancel_note IS NOT NULL OR output_sha256 IS NOT NULL OR output_staged > 0 \
                 OR conversation_ref <> 'erased:principal')",
     )
     .bind(user)
@@ -203,7 +199,7 @@ async fn erase_principal_rows_once(
     // docs/specs/2026-11-24-v2-agent-run-approvals.md: the FK is ON DELETE SET NULL. Lock order task -> agent_run -> approval_request:
     // the tasks were updated above, so lock the runs (ORDER BY id), cancel their pending parked requests, then delete (see the
     // conversation erase for why a racing park cannot leave an orphan).
-    let run_ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM agent_run WHERE principal = $1 ORDER BY id FOR UPDATE")
+    let run_ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM agent_run WHERE principal = $1 OR subject_principal = $1 ORDER BY id FOR UPDATE")
         .bind(user)
         .fetch_all(&mut *tx)
         .await?;
@@ -222,8 +218,10 @@ async fn erase_principal_rows_once(
     c.approval_notices_removed = crate::approval_notice::delete_for_principal(&mut tx, user)
         .await
         .map_err(PrincipalEraseError::Db)?;
-    // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview.
-    c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1")
+    // Subagent runs hold task text and result previews (subagents spec 4.7); the egress rows of calls bound to the principal's tasks go first,
+    // found through the runs, which takes the ingest lock and 10 s lock_timeout this early (`erase_runs_of_subject`).
+    c.egress_rows_removed = crate::egress::erase_runs_of_subject(&mut tx, user).await?;
+    c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1 OR subject_principal = $1")
         .bind(user)
         .execute(&mut *tx)
         .await?
@@ -359,7 +357,7 @@ async fn scrub_decisions_and_rationale(tx: &mut sqlx::PgConnection, user: uuid::
     c.rationale_scrubbed = scrub_rationale(tx, user).await?;
     scrub_owner_subjects(tx, user).await?;
     scrub_sender_principal(tx, user).await?;
-    c.egress_rows_removed = crate::egress::erase_principal(tx, user).await?;
+    c.egress_rows_removed += crate::egress::erase_principal(tx, user).await?;
     Ok(())
 }
 

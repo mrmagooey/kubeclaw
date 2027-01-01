@@ -882,6 +882,70 @@ async fn tool_call_api_calls_nothing() {
         (1, 1),
         "tool-call API: control: gg judged the call"
     );
+    // A call bound to one of alice's own `echo` tasks (docs/specs/2027-01-01-v2-task-bound-tool-calls.md) is still no run of `echo`:
+    // its `own_runs` guard is never called, and the control judges it like any call.
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'task_call:echo')")
+        .bind(role)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let conv = match kubeclaw_store::conversation::create_api_conversation(
+        &w.pool,
+        kubeclaw_store::registry::API_CHANNEL_INSTANCE,
+        "eng:own-runs",
+        w.alice.0,
+    )
+    .await
+    .unwrap()
+    {
+        kubeclaw_store::conversation::ApiConversation::Created(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let engagement = kubeclaw_store::task::NewTask {
+        chain_depth: 0,
+        source: "capability",
+        id: None,
+        global_cap: None,
+        capability: "echo",
+        external_id: "Eng-1",
+        principal: w.alice,
+        channel_instance: kubeclaw_store::registry::API_CHANNEL_INSTANCE,
+        conversation_ref: "eng:own-runs",
+        conversation_id: conv,
+        origin_turn_id: "turn-1",
+        description: "engagement",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: None,
+        scope_from: None,
+        budget: None,
+        max_running_per_principal: kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    };
+    kubeclaw_store::task::create_task(&w.pool, &engagement)
+        .await
+        .unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/tool-calls"))
+        .bearer_auth(&token)
+        .json(
+            &json!({"tool": "plain", "bound_task": {"capability": "echo", "external_id": "Eng-1"}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 202, "{}", r.text().await.unwrap());
+    run_pending(&w).await;
+    assert!(
+        seen(&w.cap, ECHO).is_empty(),
+        "a bound call: echo is never called: {:?}",
+        seen(&w.cap, ECHO)
+    );
+    assert_eq!(
+        seen_for(&w.cap, GG, "plain"),
+        (2, 2),
+        "a bound call: control: gg judged it"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ nested /mcp calls

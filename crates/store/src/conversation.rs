@@ -1788,7 +1788,9 @@ pub async fn owned_conversation_ids(
 /// non-empty `native_identity`. `conversation_member` is not usable here (a roster is only reported for groups) and `turn` rows are
 /// pruned after 30 days; the message sender is written on every inbound user row and never expires with the conversation.
 /// `also` is a `(instance, conversation_ref)` the request was made in (self-erase): included when it is not a group and no other
-/// sender spoke in it, even without a message of the principal's own.
+/// sender spoke in it, even without a message of the principal's own. Also every conversation of a direct tool call bound to one of the
+/// principal's tasks (`agent_run.subject_principal`, docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the call is erased with its
+/// subject as `DELETE /v1/tool-calls/:id` would erase it.
 pub async fn erasable_conversation_ids(
     pool: &PgPool,
     principal: uuid::Uuid,
@@ -1813,6 +1815,7 @@ pub async fn erasable_conversation_ids(
            )
            SELECT c.id FROM conversation c
            WHERE c.owner_principal = $1
+              OR c.id IN (SELECT conversation_id FROM agent_run WHERE subject_principal = $1)
               OR (c.id IN (SELECT id FROM cand)
                   AND NOT EXISTS (SELECT 1 FROM message m
                                   WHERE m.conversation_id = c.id AND m.role = 'user'
@@ -1853,6 +1856,7 @@ pub async fn still_erasable(
         r#"SELECT EXISTS (SELECT 1 FROM conversation c
            WHERE c.id = $4
              AND (c.owner_principal = $1
+              OR c.id IN (SELECT conversation_id FROM agent_run WHERE subject_principal = $1)
               OR (c.kind = 1
                   AND EXISTS (SELECT 1 FROM message m JOIN identity i
                                 ON i.provider = 'channel:' || c.channel_instance_id AND i.subject = m.native_identity

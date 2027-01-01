@@ -221,6 +221,11 @@ pub const CODES: &[CodeSpec] = &[
         "the tool is not available to the caller",
     ),
     c(
+        "task_not_permitted",
+        403,
+        "the caller may not bind a tool call to that capability's tasks (`invoke task_call:<capability>`, and an integration user for another user's task)",
+    ),
+    c(
         "tool_grant_required",
         403,
         "the delegate lacks a grant the approval needs",
@@ -367,6 +372,7 @@ pub const CODES: &[CodeSpec] = &[
     c("invalid_approvals", 400, "`approvals` is not a boolean"),
     c("invalid_arguments", 400, "`arguments` does not validate for the tool"),
     c("invalid_attachments", 400, "`attachments` is not valid"),
+    c("invalid_bound_task", 400, "`bound_task` is not valid"),
     c("invalid_days", 400, "`days` is outside its range"),
     c("invalid_deadline_secs", 400, "`deadline_secs` is outside its range"),
     c("invalid_grantor_qualifies", 400, "the `grantor_qualifies` filter is not a boolean"),

@@ -28,6 +28,7 @@ fn tool(requires_approval: bool) -> ToolManifest {
         user_services: false,
         exec: None,
         volumes: vec![],
+        network: None,
     }
 }
 

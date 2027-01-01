@@ -1666,6 +1666,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -1926,6 +1927,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         });
         assert_eq!(approval_source(&src, None, None), serde_json::json!({"kind": "registry"}));
         assert_eq!(approval_reasons(&src, true, &[], &Value::Null), serde_json::json!([{"kind": "egress_profile"}]));

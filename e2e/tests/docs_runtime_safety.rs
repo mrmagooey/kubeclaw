@@ -95,7 +95,7 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 632 (grants bound after a service token exists reach it) is the last (docs_governance.rs pins it exactly; this file only requires that 612 is still there).
+    // The highest accepted risk moves with every new risk: risk 637 (the `tool_invocation` quota and the running-task cap of a task-bound tool call stay the caller's) is the last (docs_governance.rs pins it exactly; this file only requires that 612 is still there).
     assert!(
         highest_risk(&raw) >= 612,
         "no accepted risk is removed: docs_governance.rs pins the exact highest number"

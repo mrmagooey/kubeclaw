@@ -293,6 +293,7 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
         "tool",
         "arguments",
         "max_iterations",
+        "bound_task",
     ]
     .iter()
     .find(|f| text.starts_with(**f))
@@ -586,6 +587,8 @@ pub(crate) fn refusal_error(refusal: &ApiRefusal) -> AdminError {
                     Some(secs) => e.with_retry_after(secs),
                     None => e,
                 },
+                // The bound task of a task-bound direct tool call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D4).
+                ApiRefusal::BoundTaskNotFound => e.with_field("bound_task"),
                 _ => e,
             }
         }
@@ -1105,6 +1108,36 @@ mod tests {
         assert_eq!(
             field_of("arguments must be an object").as_deref(),
             Some("arguments")
+        );
+        assert_eq!(
+            field_of(crate::turn::agent::BOUND_TASK_RULE).as_deref(),
+            Some("bound_task")
+        );
+    }
+
+    /// docs/specs/2027-01-01-v2-task-bound-tool-calls.md D4: a malformed `bound_task` is `invalid_bound_task`, an unknown member inside
+    /// it is `unknown_field` naming the member, and the 404 of a task that is not running names the field.
+    #[test]
+    fn bound_task_errors_name_the_field() {
+        let e = invalid_request(crate::turn::agent::BOUND_TASK_RULE);
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("invalid_bound_task", Some("bound_task"))
+        );
+        let e = invalid_request("unknown field bound_task.x");
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("unknown_field", Some("bound_task.x"))
+        );
+        let e = refusal_error(&ApiRefusal::BoundTaskNotFound);
+        assert_eq!(
+            (e.status.as_u16(), e.code.as_str(), e.field.as_deref()),
+            (404, "not_found", Some("bound_task"))
+        );
+        let e = refusal_error(&ApiRefusal::TaskNotPermitted);
+        assert_eq!(
+            (e.status.as_u16(), e.code.as_str(), e.field.as_deref()),
+            (403, "task_not_permitted", None)
         );
     }
 

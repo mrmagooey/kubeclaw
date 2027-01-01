@@ -18,11 +18,14 @@
             "minItems": 1,
             "items": {
               "type": "object",
-              "required": ["name", "image"],
+              "description": "A binding: the tool name and exactly one of `image` (one exact image string) or `images` (1 to 8 unique exact image strings, so an old and a new image overlap during a rollout; every listed image gets the profile).",
+              "required": ["name"],
               "additionalProperties": false,
+              "oneOf": [{ "required": ["image"] }, { "required": ["images"] }],
               "properties": {
                 "name": { "type": "string", "pattern": "^([a-z0-9_]+|sandbox:[a-z0-9][a-z0-9_-]{0,39})$", "description": "A tool name, or `sandbox:<name>` for a sandbox (docs/specs/2026-11-26-v2-sandbox-exec.md S6)." },
-                "image": { "type": "string", "pattern": "^[^\\s]+$" }
+                "image": { "type": "string", "pattern": "^[^\\s]+$" },
+                "images": { "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": { "type": "string", "pattern": "^[^\\s]+$" } }
               }
             }
           },

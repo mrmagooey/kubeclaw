@@ -361,9 +361,7 @@ async fn a_failure_after_register_marks_the_row_stopped_and_frees_the_locks() {
             early_health: db.early_health,
             catalog: Catalog::default(),
             keyring: KeyRing::generate("k1"),
-            egress_profiles: std::sync::Arc::new(
-                kubeclaw_coordinator::egress::EgressProfiles::default(),
-            ),
+            egress_profiles: Default::default(),
         },
         Externals {
             jobs: std::sync::Arc::new(kubeclaw_coordinator::jobs::FakeJobRunner::new(

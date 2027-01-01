@@ -793,14 +793,24 @@ pub fn shm_warnings(shm_mib: Option<u32>, resources: &serde_json::Value, ceiling
 }
 
 /// P10: `PUT /admin/registry/tools/:name` for a name the operator's egress profiles bind, but with a different
-/// image, is stored as submitted and warned: calls would fail the P9 image check. The bound image equal = no warning.
-pub fn egress_profile_warnings(tool: &str, image: &str, profiles: &crate::egress::EgressProfiles) -> Vec<String> {
+/// image, is stored as submitted and warned: calls would fail the P9 image check. The bound image equal = no warning. A tool that
+/// declares `network: "profile"` and that no binding names is stored and warned too: its calls are refused until one does.
+pub fn egress_profile_warnings(
+    tool: &str,
+    image: &str,
+    network: Option<kubeclaw_store::registry::ToolNetwork>,
+    profiles: &crate::egress::EgressProfiles,
+) -> Vec<String> {
     match profiles.binding_for(tool) {
-        Some((p, b)) if b.image != image => vec![format!(
-            "tool '{tool}' is bound to egress profile '{}' with image '{}'; this registration's image differs, so \
+        None if network == Some(kubeclaw_store::registry::ToolNetwork::Profile) => vec![format!(
+            "network is profile but no egress profile binds tool '{tool}'; calls will be refused until one does"
+        )],
+        Some((p, b)) if !b.binds(image) => vec![format!(
+            "tool '{tool}' is bound to egress profile '{}' with {}; this registration's image differs, so \
              calls fail with an image-mismatch error until the registration matches the operator's binding (or the \
-             operator updates the profile and restarts the coordinator)",
-            p.name, b.image
+             operator updates the profiles file; a running coordinator picks it up within about a minute)",
+            p.name,
+            b.describe()
         )],
         _ => Vec::new(),
     }
@@ -3525,6 +3535,7 @@ mod tests {
             shm_mib: None,
             exec: None,
             volumes: vec![],
+            network: None,
         }
     }
 
@@ -3692,20 +3703,47 @@ mod tests {
         )
         .unwrap();
         assert!(
-            egress_profile_warnings("nmap_scan", "reg/nmap@sha256:aa", &profiles).is_empty(),
+            egress_profile_warnings("nmap_scan", "reg/nmap@sha256:aa", None, &profiles).is_empty(),
             "the bound image: nothing to warn about"
         );
-        assert!(egress_profile_warnings("other", "reg/nmap@sha256:bb", &profiles).is_empty(), "unbound name");
-        assert!(egress_profile_warnings("nmap_scan", "x", &crate::egress::EgressProfiles::default()).is_empty());
+        assert!(egress_profile_warnings("other", "reg/nmap@sha256:bb", None, &profiles).is_empty(), "unbound name");
+        assert!(egress_profile_warnings("nmap_scan", "x", None, &crate::egress::EgressProfiles::default()).is_empty());
         assert_eq!(
-            egress_profile_warnings("nmap_scan", "reg/nmap@sha256:bb", &profiles),
+            egress_profile_warnings("nmap_scan", "reg/nmap@sha256:bb", None, &profiles),
             vec![
                 "tool 'nmap_scan' is bound to egress profile 'scan' with image 'reg/nmap@sha256:aa'; this \
                  registration's image differs, so calls fail with an image-mismatch error until the registration \
-                 matches the operator's binding (or the operator updates the profile and restarts the coordinator)"
+                 matches the operator's binding (or the operator updates the profiles file; a running coordinator picks it \
+                 up within about a minute)"
                     .to_string()
             ]
         );
+        let rollout = crate::egress::EgressProfiles::parse(
+            r#"{"profiles":[{"name":"scan","tools":[{"name":"nmap_scan","images":["reg/nmap@sha256:aa","reg/nmap@sha256:bb"]}]}]}"#,
+        )
+        .unwrap();
+        assert!(egress_profile_warnings("nmap_scan", "reg/nmap@sha256:bb", None, &rollout).is_empty(), "any listed image");
+        let w = egress_profile_warnings("nmap_scan", "reg/nmap@sha256:cc", None, &rollout);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("with images 'reg/nmap@sha256:aa', 'reg/nmap@sha256:bb'; this"), "{}", w[0]);
+    }
+
+    #[test]
+    fn egress_profile_warnings_name_a_declared_tool_without_a_binding() {
+        let declared = Some(kubeclaw_store::registry::ToolNetwork::Profile);
+        let profiles = crate::egress::EgressProfiles::parse(
+            r#"{"profiles":[{"name":"scan","tools":[{"name":"nmap_scan","image":"reg/nmap@sha256:aa"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            egress_profile_warnings("other", "reg/x@sha256:aa", declared, &profiles),
+            vec!["network is profile but no egress profile binds tool 'other'; calls will be refused until one does".to_string()]
+        );
+        assert!(egress_profile_warnings("nmap_scan", "reg/nmap@sha256:aa", declared, &profiles).is_empty(), "declared and bound");
+        assert!(egress_profile_warnings("other", "reg/x@sha256:aa", None, &profiles).is_empty(), "undeclared and unbound");
+        let w = egress_profile_warnings("nmap_scan", "reg/nmap@sha256:bb", declared, &profiles);
+        assert_eq!(w.len(), 1, "declared and bound to another image: only the mismatch warning");
+        assert!(w[0].contains("image-mismatch"), "{}", w[0]);
     }
 
     #[test]

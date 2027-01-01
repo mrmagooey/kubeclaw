@@ -68,7 +68,7 @@ Declare `uses.attachments: true`. The model writes the `att_...` handle it sees 
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
 `needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `attachments`, `capabilities`),
-`background`, `requires_approval`, `parallel_safe`, `scratch_mib`, `run_as`, `shm_mib`, `volumes`, `exec` and `user_services` (section 9). No other key is allowed.
+`background`, `requires_approval`, `parallel_safe`, `scratch_mib`, `run_as`, `shm_mib`, `volumes`, `exec`, `user_services` (section 9) and `network` (section 11). No other key is allowed.
 
 | Field | Type | Required | Default | Meaning |
 |---|---|---|---|---|
@@ -88,6 +88,7 @@ Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a
 | `user_services` | boolean | no | false | The calling user's own service (section 9). |
 | `requires_approval` | boolean | no | false | Hold every call for `/approve`. |
 | `parallel_safe` | boolean | no | false | Allow concurrent calls of one reply. |
+| `network` | `"profile"` | no | absent | Needs an operator egress profile; calls are refused until one binds the tool (section 11). |
 | `background` | object `{deadline_seconds, reporting?}` | no | foreground | Detached Job (below). |
 | `identity_claims` | object | no | nothing disclosed | What `/var/run/kubeclaw/identity` carries about the user: `username` and `email` (booleans), `conversation_kind` (boolean, `"direct"` or `"group"`) and `groups` (`true`, or an object with `prefixes`, the group name must start with one of them, and `sources`, the membership source must equal one of them: `local`, `oidc:*` or `oidc:<issuer>`; at least one of the two). Same rules as for capabilities: capability author guide, section 5c. |
 | `uses` | object | no | nothing | `llm`, `embeddings`, `chat`, `attachments` (booleans) and `capabilities` (names), as in section 1 of the capability author guide; a tool cannot declare `tasks` or `agents`. |
@@ -619,7 +620,7 @@ Per the project's stance, mail goes through an HTTP mail API on a catalog `Host`
 
 ## 11. Tools that need raw network access
 
-A tool that needs UDP, ICMP, raw sockets or normal DNS (an nmap scan, an SNMP walk) cannot ask for it. Your manifest has no egress field and the registry will not take one. The infra operator binds your exact `{name, image}` to an egress profile (INSTALL.md, "Operating egress profiles"); a bound Job gets the label the operator's NetworkPolicy selects, and whatever the profile adds (cluster DNS, ICMP echo, `NET_RAW`, a forced approval). If you re-register the tool under a different image, the binding stops applying and calls fail with an image-mismatch error until the operator updates the profile, so ask for the digest to be bound.
+A tool that needs UDP, ICMP, raw sockets or normal DNS (an nmap scan, an SNMP walk) cannot ask for it: the manifest cannot say what the pod may reach. It can declare `"network": "profile"`, which says only that the tool needs a binding: without one every call is refused with `tool '<name>' has network: profile but no egress profile binds it; the operator must bind it before the tool can run` (before any approval prompt, task or Job) instead of the pod's packets being dropped until a timeout, registering it without a binding returns a warning, and the coordinator names it in its log at startup and on every profiles reload. Declare it for any tool that cannot work without the profile; any other value is refused at registration. An undeclared tool runs with broker-only egress, or under a profile if the operator binds it anyway. The infra operator binds your exact `{name, image}` to an egress profile (INSTALL.md, "Operating egress profiles"); a bound Job gets the label the operator's NetworkPolicy selects, and whatever the profile adds (cluster DNS, ICMP echo, `NET_RAW`, a forced approval). If you re-register the tool under a different image, the binding stops applying and calls fail with an image-mismatch error until the operator updates the profile, so ask for the digest to be bound. During a rollout the operator can list your old and new digest together, so calls keep working while you re-register.
 
 Walkthrough, a port scan as a background tool:
 
@@ -649,7 +650,8 @@ code, never your output.
 - **What your exit becomes.** A non-zero exit, or exit 0 with output that is not a valid result, is `tool_error`; a valid result with
   `"isError": true` is `tool_error`; a call that outlives `timeout_seconds` is `tool_timed_out`; a tail that starts `killed: OOMKilled` or
   `killed: evicted` is `tool_resource_limit`; the platform's own could-not-run texts (`the tool could not be run`, `the tool's pod was lost`, `the tool's workspace could
-  not be prepared`, `tool output too large`, `tool output was not valid UTF-8`, `tool execution is disabled: ...`) are `tool_unavailable`.
+  not be prepared`, `tool output too large`, `tool output was not valid UTF-8`, `tool execution is disabled: ...`, and `tool '<name>' has network: profile but no egress profile binds it; ...`
+  for a tool that declares `network: "profile"` with no binding, section 11) are `tool_unavailable`.
 - A tool that prints one of the platform's fixed texts on stderr can choose among `tool_error`, `tool_resource_limit` and `tool_unavailable`
   for its own tool. The effect is the label only.
 - **A runner failure is per call.** If the Job runner itself fails for a call (for example the cluster refuses the Job), only that call fails: the

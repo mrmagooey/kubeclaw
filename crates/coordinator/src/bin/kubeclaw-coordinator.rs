@@ -449,7 +449,7 @@ async fn build_externals(
     config: &CoordinatorConfig,
     catalog: &Catalog,
     keyring: &KeyRing,
-    egress_profiles: &Arc<kubeclaw_coordinator::egress::EgressProfiles>,
+    egress_profiles: &kubeclaw_coordinator::egress::EgressProfilesHandle,
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Externals> {
     // `none` builds no Kubernetes client at all: tool calls are refused and the workload-identity exchange fails closed.

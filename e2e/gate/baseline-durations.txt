@@ -203,4 +203,5 @@
 0.00 docs_tool_result_ids_round_trip 11
 0.00 docs_tool_result_filtered_flag 5
 0.00 docs_run_file_export 14
+0.00 docs_task_bound_tool_calls 4
 1200.00 run_file_export 8 estimate

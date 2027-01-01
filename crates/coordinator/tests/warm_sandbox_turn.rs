@@ -366,6 +366,7 @@ async fn seed(w: &W, sb: &Sb, conv: Uuid, state: &str, approved: Option<&str>) -
             mounts: Vec::new(),
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -792,6 +793,113 @@ async fn a_changed_fingerprint_restarts_the_pod_and_the_result_carries_the_reset
     assert_eq!((r[0].0.as_str(), r[0].1), ("ready", 2));
     assert_eq!(w.jobs.warm_pod_names().len(), 1);
     assert_eq!(sandbox::warm_stops("w_fp", "changed"), 1);
+}
+
+/// A reloaded egress profile whose posture changed (here `ping`) replaces a warm `network: profile` pod at its next claim: the row's
+/// fingerprint carries the profile posture, so the claim mismatches and the existing restart path runs.
+#[tokio::test]
+async fn a_profile_change_replaces_a_warm_profile_pod_at_its_next_claim() {
+    let s = warm_sb("w_prof", "never", &["/bin/cat"]);
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_prof", json!(["/bin/cat", "a"])))]),
+            done(),
+            batch(vec![call("c2", args("w_prof", json!(["/bin/cat", "b"])))]),
+            done(),
+            batch(vec![call("c3", args("w_prof", json!(["/bin/cat", "c"])))]),
+            done(),
+        ],
+        vec![s],
+        Opts::default(),
+    )
+    .await;
+    sqlx::query("UPDATE sandbox_manifest SET network = 'profile' WHERE name = $1")
+        .bind("w_prof")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let bind = |ping: bool| {
+        Arc::new(
+            kubeclaw_coordinator::egress::EgressProfiles::parse(
+                &json!({"profiles": [{"name": "scan", "ping": ping, "tools": [{"name": "sandbox:w_prof", "image": IMAGE}]}]})
+                    .to_string(),
+            )
+            .unwrap(),
+        )
+    };
+    let posture = |p: &kubeclaw_coordinator::egress::EgressProfiles| p.binding_for("sandbox:w_prof").unwrap().0.posture();
+    let row_fp = || async {
+        sqlx::query_scalar::<_, String>("SELECT fingerprint FROM warm_sandbox WHERE sandbox = $1 AND state <> 'stopping'")
+            .bind("w_prof")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let (before, after) = (bind(false), bind(true));
+    w.jobs.set_egress_profiles(before.clone());
+    run(&w).await;
+    assert_eq!(seen(&w, "c1"), ("/bin/cat a".to_string(), false));
+    assert!(row_fp().await.ends_with(&format!("|egress:{}", posture(&before))), "{}", row_fp().await);
+    // An unchanged file (a reinstall of equal content) keeps the pod.
+    w.jobs.set_egress_profiles(bind(false));
+    run(&w).await;
+    assert_eq!(seen(&w, "c2"), ("/bin/cat b".to_string(), false));
+    assert_eq!(w.jobs.warm_starts(), 1);
+    // The posture changes: the next claim replaces the pod.
+    w.jobs.set_egress_profiles(after.clone());
+    run(&w).await;
+    assert_eq!(seen(&w, "c3"), (format!("{NOTE}\n/bin/cat c"), false));
+    assert_eq!(w.jobs.warm_starts(), 2);
+    assert_eq!(sandbox::warm_stops("w_prof", "changed"), 1);
+    assert_eq!(w.jobs.warm_pod_names().len(), 1, "the old pod was deleted");
+    assert!(row_fp().await.ends_with(&format!("|egress:{}", posture(&after))), "{}", row_fp().await);
+    assert_ne!(posture(&before), posture(&after));
+}
+
+/// Admission/spawn consistency for sandboxes: a `network: profile` sandbox call whose profile is reloaded while its approval is
+/// pending is refused before anything runs, per call (by the runner: the fixed sandbox refusal) and warm (at the warm dispatch: the
+/// changed text).
+#[tokio::test]
+async fn a_reload_during_a_pending_sandbox_approval_refuses_the_call() {
+    let bind = |ping: bool, name: &str| {
+        Arc::new(
+            kubeclaw_coordinator::egress::EgressProfiles::parse(
+                &json!({"profiles": [{"name": "scan", "ping": ping, "tools": [{"name": format!("sandbox:{name}"), "image": IMAGE}]}]})
+                    .to_string(),
+            )
+            .unwrap(),
+        )
+    };
+    for warm in [false, true] {
+        let mut s = warm_sb("p_gate", "always", &["/bin/cat"]);
+        if !warm {
+            s.warm = None;
+        }
+        let w = world(vec![batch(vec![call("c1", args("p_gate", json!(["/bin/cat", "a"])))]), done()], vec![s], Opts::default()).await;
+        sqlx::query("UPDATE sandbox_manifest SET network = 'profile' WHERE name = $1")
+            .bind("p_gate")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        w.jobs.set_egress_profiles(bind(false, "p_gate"));
+        let r = spawn_turn(&w, "c1").await;
+        let code = prompt(&w, 1).await;
+        w.jobs.set_egress_profiles(bind(true, "p_gate"));
+        decide(&w, "c1", &code, Decision::Approve).await;
+        finish(r).await;
+        let (text, is_error) = seen(&w, "c1");
+        assert!(is_error, "warm={warm}: {text}");
+        if warm {
+            assert_eq!(
+                text,
+                "the operator's egress profile for 'sandbox:p_gate' changed while this call was being started; call the tool again"
+            );
+        } else {
+            assert!(!text.contains("/bin/cat a"), "warm={warm}: {text}");
+        }
+        assert!(w.jobs.received().is_empty(), "warm={warm}: no per-call Job ran");
+        assert_eq!((w.jobs.warm_starts(), w.jobs.warm_execs()), (0, 0), "warm={warm}: no pod");
+    }
 }
 
 #[tokio::test]
@@ -1227,6 +1335,7 @@ async fn orphan_pods_are_deleted_only_past_the_age_floor_and_pods_with_rows_neve
         mounts: Vec::new(),
         // unscoped: warm pod spec fixture
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        egress_admitted: None,
     };
     let now = chrono::Utc::now();
     w.jobs.insert_warm_pod(
@@ -1486,6 +1595,7 @@ async fn a_preapproved_call_whose_row_was_replaced_before_dispatch_fails_closed(
                     mounts: Vec::new(),
                     // unscoped: warm pod spec fixture
                     scope: kubeclaw_broker::ScopeClaim::Unscoped,
+                    egress_admitted: None,
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),
@@ -1579,6 +1689,7 @@ async fn an_approved_call_that_dispatches_after_replacement_seeds_only_the_row_i
                     mounts: Vec::new(),
                     // unscoped: warm pod spec fixture
                     scope: kubeclaw_broker::ScopeClaim::Unscoped,
+                    egress_admitted: None,
                 },
                 WarmPhase::Running,
                 chrono::Utc::now(),
