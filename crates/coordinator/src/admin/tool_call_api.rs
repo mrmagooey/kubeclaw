@@ -79,7 +79,28 @@ fn is_terminal(run: &ApiRun) -> bool {
 pub fn list_item(run: &ApiRun, user: &Value) -> Value {
     let mut v = super::run_view::base(run, user);
     v.insert("tool".into(), tool_and_arguments(run).0);
+    let (bound_task, subject) = binding_keys(run);
+    v.insert("bound_task".into(), bound_task);
+    v.insert("subject".into(), subject);
     Value::Object(v)
+}
+
+/// `bound_task` (`{capability, external_id}`) and `subject` (`{id}`) of a task-bound call, both `null` for an unbound one
+/// (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D1). The subject is named by id only: the caller is not entitled to another user's
+/// username.
+fn binding_keys(run: &ApiRun) -> (Value, Value) {
+    let row = &run.row;
+    match (
+        &row.bound_task_capability,
+        &row.bound_task_external_id,
+        row.subject_principal,
+    ) {
+        (Some(capability), Some(external_id), Some(subject)) => (
+            json!({"capability": capability, "external_id": external_id}),
+            json!({"id": subject}),
+        ),
+        _ => (Value::Null, Value::Null),
+    }
 }
 
 fn view(
@@ -276,6 +297,33 @@ async fn delete_route(
 }
 
 /// The declarations of the direct tool-call routes (the shape of the agent-run routes with the tool call's own views).
+/// The error codes of `POST /v1/tool-calls`: every code of a start ([`super::agent_run_api::START_ERRORS`], shared with
+/// `POST /v1/agent-runs`) and the two of a task-bound call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D4), which only this route
+/// answers.
+const TOOL_CALL_START_ERRORS: &[&str] = &[
+    "agent_run_api_disabled",
+    "agent_run_api_unavailable",
+    "invalid_idempotency_key",
+    "api_not_permitted",
+    "idempotency_key_used",
+    "agent_not_available",
+    "tool_not_available",
+    "too_many_runs",
+    "quota_exceeded",
+    "capacity_reached",
+    "request_in_progress",
+    "start_busy",
+    "invalid_profile",
+    "invalid_task",
+    "invalid_tool",
+    "invalid_arguments",
+    "invalid_deadline_secs",
+    "invalid_approvals",
+    "invalid_attachments",
+    "task_not_permitted",
+    "invalid_bound_task",
+];
+
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
@@ -286,8 +334,13 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             ("arguments", open_obj(vec![])),
             ("deadline_secs", integer()),
             ("approvals", boolean()),
+            (
+                "bound_task",
+                obj(vec![("capability", string()), ("external_id", string())]),
+            ),
         ],
     );
+
     vec![
         doc(
             "POST",
@@ -299,7 +352,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         .body(start)
         .ok(202, r("ToolCall"))
         .ok(200, r("ToolCall"))
-        .errors(super::agent_run_api::START_ERRORS),
+        .errors(TOOL_CALL_START_ERRORS),
         doc(
             "GET",
             "/v1/tool-calls",
@@ -384,6 +437,32 @@ mod tests {
             text: text.map(str::to_string),
             source: text.map(|_| "task"),
             pending: None,
+        }
+    }
+
+    #[test]
+    fn the_tool_call_start_errors_are_the_start_errors_and_the_two_binding_codes() {
+        let (shared, extra) = TOOL_CALL_START_ERRORS.split_at(super::super::agent_run_api::START_ERRORS.len());
+        assert_eq!(shared, super::super::agent_run_api::START_ERRORS);
+        assert_eq!(extra, ["task_not_permitted", "invalid_bound_task"]);
+    }
+
+    #[test]
+    fn a_bound_call_names_its_task_and_the_subject_id_only() {
+        let unbound = call(RunStatus::Pending);
+        let item = list_item(&unbound, &Value::Null);
+        assert_eq!((item["bound_task"].clone(), item["subject"].clone()), (Value::Null, Value::Null));
+        assert!(item.as_object().unwrap().contains_key("bound_task") && item.as_object().unwrap().contains_key("subject"));
+        let subject = Uuid::new_v4();
+        let bound = call(RunStatus::Pending).with_binding(Some(&kubeclaw_store::agent_run::BoundTask {
+            task: Uuid::new_v4(),
+            subject,
+            capability: "echo".into(),
+            external_id: "Eng-1".into(),
+        }));
+        for v in [list_item(&bound, &Value::Null), fresh_view(&bound, &Value::Null)] {
+            assert_eq!(v["bound_task"], json!({"capability": "echo", "external_id": "Eng-1"}));
+            assert_eq!(v["subject"], json!({"id": subject}), "the id only, never a username");
         }
     }
 

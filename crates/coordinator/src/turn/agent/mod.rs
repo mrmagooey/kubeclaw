@@ -29,6 +29,7 @@ use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::agent_profile::{self, AgentProfile};
 use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunCounts, RunStatus, StartedBy};
 use kubeclaw_store::attachment_handle::{self, ResolveError};
+use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -640,6 +641,37 @@ pub struct ApiStart {
     /// `Some(tool)` = a direct tool call (`POST /v1/tool-calls`, docs/specs/2026-12-05-v2-tool-call-api.md): `profile` is the reserved
     /// [`TOOL_CALL_PROFILE`] and `task` is `llm::direct::direct_task(tool, arguments)`. `None` = a model run.
     pub tool_call: Option<String>,
+    /// `Some` = a direct tool call bound to a running capability task (docs/specs/2027-01-01-v2-task-bound-tool-calls.md); only
+    /// `POST /v1/tool-calls` accepts it. `None` = unbound (every model run).
+    pub bound_task: Option<BoundTaskRef>,
+}
+
+/// The `bound_task` member of `POST /v1/tool-calls`: the capability and the task's external id (unique per capability).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTaskRef {
+    pub capability: String,
+    pub external_id: String,
+}
+
+/// The rule of a `bound_task` member: every refusal text starts with `bound_task` (so the route names the field) and never echoes a value.
+pub const BOUND_TASK_RULE: &str = "bound_task must be an object with a capability name and an external_id (1 to 128 of A-Z a-z 0-9 . _ : -, starting with a letter or digit)";
+
+/// Validates the `bound_task` member of a direct tool call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D1).
+fn parse_bound_task(value: &Value) -> Result<BoundTaskRef, String> {
+    let Some(map) = value.as_object() else {
+        return Err(BOUND_TASK_RULE.to_string());
+    };
+    if let Some(unknown) = map.keys().find(|k| !["capability", "external_id"].contains(&k.as_str())) {
+        return Err(format!("unknown field bound_task.{unknown}"));
+    }
+    match (map.get("capability"), map.get("external_id")) {
+        (Some(Value::String(capability)), Some(Value::String(external_id)))
+            if crate::agent_names::valid_capability_name(capability) && kubeclaw_store::task::valid_external_id(external_id) =>
+        {
+            Ok(BoundTaskRef { capability: capability.clone(), external_id: external_id.clone() })
+        }
+        _ => Err(BOUND_TASK_RULE.to_string()),
+    }
 }
 
 /// The reserved profile of a direct tool call. No operator profile may carry the name and no model run may name it.
@@ -674,9 +706,10 @@ pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
     let Some(map) = body.as_object() else {
         return Err("the request body must be a JSON object".to_string());
     };
-    if let Some(unknown) = map.keys().find(|k| !["tool", "arguments", "deadline_secs", "approvals"].contains(&k.as_str())) {
+    if let Some(unknown) = map.keys().find(|k| !["tool", "arguments", "deadline_secs", "approvals", "bound_task"].contains(&k.as_str())) {
         return Err(format!("unknown field {unknown}"));
     }
+    let bound_task = map.get("bound_task").map(parse_bound_task).transpose()?;
     let tool = match map.get("tool") {
         Some(Value::String(t)) if !t.is_empty() && t.chars().count() <= 128 && !t.chars().any(char::is_control) => t.clone(),
         _ => return Err("tool must be a string of 1 to 128 characters".to_string()),
@@ -700,6 +733,7 @@ pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
         }
     })?;
     start.tool_call = Some(tool);
+    start.bound_task = bound_task;
     Ok(start)
 }
 
@@ -728,7 +762,7 @@ pub fn validate_api_start(body: &Value) -> Result<ApiStart, String> {
         .map(|(k, v)| (if k == "deadline_secs" { "deadline_seconds".to_string() } else { k.clone() }, v.clone()))
         .collect();
     match parse_args(AgentToolMode::Background, &Value::Object(rest)) {
-        Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals, tool_call: None }),
+        Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals, tool_call: None, bound_task: None }),
         Err((_, result, _, _)) => Err(result["content"][0]["text"]
             .as_str()
             .unwrap_or("invalid arguments")
@@ -751,7 +785,9 @@ pub enum AdmitOrigin<'a> {
     /// per-turn slot (there is no turn), the per-principal API cap before the `agent_run` quota, `approval_reachable` = `approvals`, no nesting
     /// and no attachments. `ctx` is a synthetic context whose `conversation` is never read.
     /// `tool_call`: `Some(tool)` for a direct tool call (the profile is built, not read; `api:tool_calls` was authorized by the caller).
-    Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str> },
+    /// `subject`: the bound task's user of a task-bound direct tool call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the API cap
+    /// and the `agent_run` quota are its; every authorization stays `ctx.principal`'s. `None` for every other start.
+    Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str>, subject: Option<PrincipalId> },
     /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
     /// slotless parts (no turn slot, no end signal, approvals only when the manifest opts in (`approvals`), headroom read-only before the quota) but without the API's per-user cap,
     /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
@@ -792,6 +828,9 @@ struct Detached {
     approvals: bool,
     run_id: Uuid,
     api_cap: bool,
+    /// The principal the API cap and the `agent_run` quota are charged to: the subject of a task-bound direct tool call, else `None`
+    /// (`ctx.principal`).
+    charged: Option<PrincipalId>,
 }
 
 /// A refusal of the shared core. `TurnEnded` is the capability origin's "the turn is not live" (nothing spent); the model origin maps it to
@@ -896,13 +935,14 @@ pub enum ApiAdmit {
     Capacity(String),
 }
 
-/// The API origin of the admission core (see `AdmitOrigin::Api`). `ctx` is the synthetic admission context; `run_id` the idempotent id.
-pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart, run_id: Uuid) -> anyhow::Result<ApiAdmit> {
+/// The API origin of the admission core (see `AdmitOrigin::Api`). `ctx` is the synthetic admission context; `run_id` the idempotent id;
+/// `subject` the bound task's user of a task-bound direct tool call.
+pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart, run_id: Uuid, subject: Option<PrincipalId>) -> anyhow::Result<ApiAdmit> {
     let mut arguments = json!({"profile": start.profile, "task": start.task});
     if let Some(d) = start.deadline_seconds {
         arguments["deadline_seconds"] = json!(d);
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Api { approvals: start.approvals, run_id, tool_call: start.tool_call.as_deref() }, "", &arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Api { approvals: start.approvals, run_id, tool_call: start.tool_call.as_deref(), subject }, "", &arguments).await? {
         Ok((admission, _, _)) => ApiAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(_) | CoreRefusal::Denied(_)) => ApiAdmit::NotAvailable,
         Err(CoreRefusal::ApiCapped) => ApiAdmit::TooManyRuns,
@@ -1079,8 +1119,9 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool, 
 /// The read-only gates of a run with no turn, decided BEFORE the `agent_run` quota is charged so a refusal spends no token: the
 /// API's per-principal cap of non-terminal runs (`api_cap`), then the caps `create_task` enforces. A concurrent start can still take the
 /// last slot after this read (the API's per-user start lock closes that between API starts); `create_task` then decides.
-async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::control::AgentRunLimits, api_cap: bool) -> anyhow::Result<Result<(), CoreRefusal>> {
-    if api_cap && agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
+/// The API cap is counted for `d.charged` (a task-bound call's subject) when set; the headroom stays `ctx.principal`'s (its task row).
+async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::control::AgentRunLimits, d: &Detached) -> anyhow::Result<Result<(), CoreRefusal>> {
+    if d.api_cap && agent_run::count_active_api_runs(&deps.pool, d.charged.unwrap_or(ctx.principal).0).await? >= i64::from(limits.api_max_per_principal) {
         return Ok(Err(CoreRefusal::ApiCapped));
     }
     Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background), deps.turn_control.max_running_tasks_per_principal()).await? {
@@ -1110,9 +1151,9 @@ async fn admit_core(
             (*mode, None, None, None)
         }
         AdmitOrigin::Capability { via, .. } => (AgentToolMode::Foreground, Some(via), Some(via), None),
-        AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some(Detached { approvals, run_id, api_cap: true })),
+        AdmitOrigin::Api { approvals, run_id, subject, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some(Detached { approvals, run_id, api_cap: true, charged: subject })),
         AdmitOrigin::CapabilityTask { via, run_id, approvals, .. } => {
-            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals, run_id, api_cap: false }))
+            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals, run_id, api_cap: false, charged: None }))
         }
     };
     let direct_tool = if let AdmitOrigin::Api { tool_call, .. } = origin { tool_call } else { None };
@@ -1200,7 +1241,7 @@ async fn admit_core(
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
     // The API origin has no turn: no slot, no end signal; its gate (per-principal cap, headroom) comes BEFORE the quota (spec 8.2 steps 5, 6).
     let end = if let Some(d) = api {
-        if let Err(refused) = detached_gate(deps, ctx, limits, d.api_cap).await? {
+        if let Err(refused) = detached_gate(deps, ctx, limits, &d).await? {
             return Ok(Err(refused));
         }
         None
@@ -1211,7 +1252,7 @@ async fn admit_core(
             SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
         }
     };
-    if let Err(refusal) = consume_agent_run_quota(deps, ctx, api.is_some()).await? {
+    if let Err(refusal) = consume_agent_run_quota(deps, ctx, api.is_some(), api.as_ref().and_then(|d| d.charged)).await? {
         return Ok(Err(refusal));
     }
     // An approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
@@ -1285,11 +1326,12 @@ async fn admit_core(
 }
 
 /// Owner admission (HA-D2, W26), then the `agent_run` quota consume of an admitted subagent start. `Err(refusal)` for an exceeded or
-/// anonymous-denied quota (an API start's refusal is [`CoreRefusal::ApiQuota`]).
-async fn consume_agent_run_quota(deps: &TurnDeps, ctx: &TurnContext, api: bool) -> anyhow::Result<Result<(), CoreRefusal>> {
+/// anonymous-denied quota (an API start's refusal is [`CoreRefusal::ApiQuota`]). `charged`: the principal the token is taken from when it
+/// is not `ctx.principal` (a task-bound direct tool call's subject, docs/specs/2027-01-01-v2-task-bound-tool-calls.md).
+async fn consume_agent_run_quota(deps: &TurnDeps, ctx: &TurnContext, api: bool, charged: Option<PrincipalId>) -> anyhow::Result<Result<(), CoreRefusal>> {
     crate::turn::durable::admit(deps, ctx)?;
     let quota_refusal = |r: PreDispatchRefusal| if api { CoreRefusal::ApiQuota(r) } else { CoreRefusal::Refused(r) };
-    Ok(match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
+    Ok(match quota::check_and_consume(&deps.pool, &charged.unwrap_or(ctx.principal), Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
         QuotaDecision::Allow => Ok(()),
         QuotaDecision::Exceeded { retry_after_secs } => Err(quota_refusal(refusal(
             metrics::RefusalKind::Platform,
@@ -1761,11 +1803,54 @@ mod tests {
             let err = parse_args(mode, &json!({"profile": "p", "task": "t", "target_scope": scope})).err().expect("refused");
             assert!(err.1["content"][0]["text"].as_str().unwrap().contains("unexpected argument `target_scope`"), "{err:?}");
         }
-        // The API-key start and the direct tool-call start refuse it too: their runs are never scoped.
+        // The API-key start and the direct tool-call start refuse it too: a body never sets a scope (a direct call is scoped only by
+        // the task it is bound to, `bound_task`).
         let e = validate_api_start(&json!({"profile": "p", "task": "t", "target_scope": scope})).expect_err("refused");
         assert!(e.contains("unexpected argument `target_scope`"), "{e}");
         let e = validate_tool_call_start(&json!({"tool": "x", "target_scope": scope})).expect_err("refused");
         assert!(e.contains("target_scope"), "{e}");
+    }
+
+    #[test]
+    fn a_tool_call_start_takes_an_optional_bound_task() {
+        let start = validate_tool_call_start(&json!({"tool": "x"})).unwrap();
+        assert_eq!(start.bound_task, None);
+        let start = validate_tool_call_start(&json!({"tool": "x", "bound_task": {"capability": "echo", "external_id": "Eng-1"}})).unwrap();
+        assert_eq!(start.bound_task, Some(BoundTaskRef { capability: "echo".into(), external_id: "Eng-1".into() }));
+        // The run body built from it carries no binding: the task text is the tool and its arguments only.
+        assert!(!start.task.contains("bound_task") && !start.task.contains("Eng-1"), "{}", start.task);
+    }
+
+    #[test]
+    fn a_bad_bound_task_is_refused_with_its_own_text() {
+        let long = "a".repeat(129);
+        let bad = [
+            json!("Eng-1"),
+            json!(["echo", "Eng-1"]),
+            json!({"external_id": "Eng-1"}),
+            json!({"capability": "echo"}),
+            json!({"capability": "echo", "external_id": 7}),
+            json!({"capability": 7, "external_id": "Eng-1"}),
+            json!({"capability": "Echo", "external_id": "Eng-1"}),
+            json!({"capability": "a/b", "external_id": "Eng-1"}),
+            json!({"capability": "echo", "external_id": ".x"}),
+            json!({"capability": "echo", "external_id": long}),
+            json!({"capability": "echo", "external_id": "a b"}),
+        ];
+        for b in bad {
+            let e = validate_tool_call_start(&json!({"tool": "x", "bound_task": b})).expect_err("refused");
+            assert_eq!(e, BOUND_TASK_RULE, "{b}");
+            assert!(e.starts_with("bound_task"));
+            assert!(!e.contains("Eng-1") && !e.contains("Echo") && !e.contains("a/b") && !e.contains("a b"), "{e}");
+        }
+        let e = validate_tool_call_start(&json!({"tool": "x", "bound_task": {"capability": "echo", "external_id": "E", "x": 1}})).expect_err("refused");
+        assert_eq!(e, "unknown field bound_task.x");
+    }
+
+    #[test]
+    fn an_agent_run_start_does_not_take_bound_task() {
+        let e = validate_api_start(&json!({"profile": "p", "task": "t", "bound_task": {"capability": "echo", "external_id": "E"}})).expect_err("refused");
+        assert!(e.contains("unexpected argument `bound_task`"), "{e}");
     }
 
     fn cap_tool(cap: &str, name: &str) -> VisibleTool {

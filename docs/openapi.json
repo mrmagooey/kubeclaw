@@ -7715,6 +7715,34 @@
           "approvals": {
             "type": "boolean"
           },
+          "bound_task": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "capability": {
+                    "type": "string"
+                  },
+                  "external_id": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "capability",
+                  "external_id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "channel_instance": {
             "type": "string"
           },
@@ -7903,6 +7931,16 @@
           "status": {
             "$ref": "#/components/schemas/RunStatus"
           },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "task_id": {
             "oneOf": [
               {
@@ -7966,6 +8004,8 @@
           "started_via",
           "parent_task",
           "tool",
+          "bound_task",
+          "subject",
           "profile_snapshot",
           "effective_tools",
           "owner_instance",
@@ -7996,6 +8036,34 @@
           },
           "approvals": {
             "type": "boolean"
+          },
+          "bound_task": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "capability": {
+                    "type": "string"
+                  },
+                  "external_id": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "capability",
+                  "external_id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "channel_instance": {
             "type": "string"
@@ -8126,6 +8194,16 @@
           "status": {
             "$ref": "#/components/schemas/RunStatus"
           },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "task_id": {
             "oneOf": [
               {
@@ -8188,7 +8266,9 @@
           "started_by",
           "started_via",
           "parent_task",
-          "tool"
+          "tool",
+          "bound_task",
+          "subject"
         ],
         "type": "object"
       },
@@ -10935,6 +11015,29 @@
             "type": "boolean"
           },
           "arguments": {},
+          "bound_task": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "capability": {
+                    "type": "string"
+                  },
+                  "external_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "capability",
+                  "external_id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
           },
@@ -11013,6 +11116,26 @@
           "status": {
             "$ref": "#/components/schemas/RunStatus"
           },
+          "subject": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "terminal": {
             "type": "boolean"
           },
@@ -11046,6 +11169,8 @@
           "approvals",
           "api_key",
           "tool",
+          "bound_task",
+          "subject",
           "arguments",
           "pending_approval_id",
           "is_error",
@@ -11069,6 +11194,29 @@
           },
           "approvals": {
             "type": "boolean"
+          },
+          "bound_task": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "capability": {
+                    "type": "string"
+                  },
+                  "external_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "capability",
+                  "external_id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -11117,6 +11265,26 @@
           "status": {
             "$ref": "#/components/schemas/RunStatus"
           },
+          "subject": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "terminal": {
             "type": "boolean"
           },
@@ -11146,7 +11314,9 @@
           "deadline_at",
           "approvals",
           "api_key",
-          "tool"
+          "tool",
+          "bound_task",
+          "subject"
         ],
         "type": "object"
       },
@@ -46178,6 +46348,22 @@
                     "required": [],
                     "type": "object"
                   },
+                  "bound_task": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "capability": {
+                        "type": "string"
+                      },
+                      "external_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "capability",
+                      "external_id"
+                    ],
+                    "type": "object"
+                  },
                   "deadline_secs": {
                     "type": "integer"
                   },
@@ -46223,7 +46409,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_idempotency_key`, `invalid_json`, `invalid_profile`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_bound_task`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_idempotency_key`, `invalid_json`, `invalid_profile`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -46243,7 +46429,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `agent_not_available`, `api_not_permitted`, `forbidden`, `key_scope`, `tool_not_available` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `agent_not_available`, `api_not_permitted`, `forbidden`, `key_scope`, `task_not_permitted`, `tool_not_available` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {

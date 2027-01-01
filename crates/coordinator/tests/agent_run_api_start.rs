@@ -286,6 +286,7 @@ fn req(principal: PrincipalId, key: Option<&str>, task: &str, approvals: bool) -
             deadline_seconds: None,
             approvals,
             tool_call: None,
+            bound_task: None,
         },
         api_key: None,
     }
@@ -1795,6 +1796,7 @@ async fn admission_never_reads_the_conversation_of_its_context() {
         deadline_seconds: None,
         approvals: true,
         tool_call: None,
+        bound_task: None,
     };
     let mut effective = Vec::new();
     // A nil placeholder (what the starter uses), an unrelated random id and the id of a REAL other conversation admit identically.
@@ -1803,7 +1805,7 @@ async fn admission_never_reads_the_conversation_of_its_context() {
         let run_id = Uuid::new_v4();
         let mut ctx = api_context(w.ann, run_id);
         ctx.conversation = kubeclaw_store::conversation::ConversationId(conversation);
-        match admit_for_api(&w.deps, &ctx, &start, run_id).await.unwrap() {
+        match admit_for_api(&w.deps, &ctx, &start, run_id, None).await.unwrap() {
             ApiAdmit::Admitted(adm) => {
                 assert_eq!(adm.run_id, run_id, "the id comes from the origin");
                 assert!(adm.guard.is_none() && adm.attachments.is_empty() && adm.run_depth == 0);

@@ -2354,15 +2354,15 @@ pub async fn bound_call_live(
 }
 
 /// The running capability task of `capability` whose external id is `external_id` (case-insensitive, as every task lookup), owned by an
-/// active human user who is not the anonymous principal: `(task, subject, deadline_at)`, or `None` for any other case (docs/specs/
-/// 2027-01-01-v2-task-bound-tool-calls.md D2 rules 2 and 3). Read-only; the start transaction re-checks under its locks.
+/// active human user who is not the anonymous principal: `(task, subject, external_id as stored)`, or `None` for any other case
+/// (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D2 rules 2 and 3). Read-only; the start transaction re-checks under its locks.
 pub async fn bound_candidate(
     pool: &PgPool,
     capability: &str,
     external_id: &str,
-) -> anyhow::Result<Option<(uuid::Uuid, uuid::Uuid, chrono::DateTime<chrono::Utc>)>> {
+) -> anyhow::Result<Option<(uuid::Uuid, uuid::Uuid, String)>> {
     Ok(sqlx::query_as(
-        r#"SELECT t.id, t.principal, t.deadline_at FROM task t JOIN "user" u ON u.id = t.principal
+        r#"SELECT t.id, t.principal, t.external_id FROM task t JOIN "user" u ON u.id = t.principal
            WHERE t.source = 'capability' AND t.capability = $1 AND t.external_key = $2 AND t.status = 'running'
              AND t.deadline_at > now() AND u.status = 'active' AND u.kind = 'human' AND u.id <> $3"#,
     )

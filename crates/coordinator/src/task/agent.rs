@@ -40,6 +40,9 @@ pub const AGENT_REGISTRATION_FAILED_TEXT: &str = "subagent could not be started"
 pub const RESTART_TEXT: &str = "coordinator_restarted";
 /// What the task of a run that could not even begin completes with.
 pub const RUN_FAILED_TEXT: &str = "the subagent could not be run";
+/// What a task-bound direct tool call ends with when the capability task it was bound to is no longer running, or its user is no longer
+/// active (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D3): at its start, on resume after an approval, or when its watcher sees it.
+pub const BOUND_TASK_ENDED_TEXT: &str = "the task this call was bound to is no longer running";
 /// A panic inside a run.
 pub const RUN_PANIC_TEXT: &str = "the subagent stopped unexpectedly";
 
@@ -110,8 +113,23 @@ async fn resolve_scope_task(deps: &TurnDeps, run: Uuid, task_id: TaskId) -> Opti
 }
 
 /// The run's turn context, or `None` after ending the run as failed: a run whose scope task cannot be resolved must not go on (see
-/// [`resolve_scope_task`]).
+/// [`resolve_scope_task`]), nor a task-bound direct tool call whose bound task stopped or whose subject is no longer active (a pending call
+/// claimed late, a parked call resumed after its approval); a store error on that read ends it too (fail closed).
 async fn run_context_or_end(deps: &TurnDeps, row: &RunRow, nest: bool, (owner, task_id): (Uuid, TaskId), guard: &mut RunRowGuard) -> Option<TurnContext> {
+    if let Some((bound, subject)) = row.binding() {
+        let text = match task::task_live_and_principal_active(&deps.pool, TaskId(bound), PrincipalId(subject)).await {
+            Ok(true) => None,
+            Ok(false) => Some(BOUND_TASK_ENDED_TEXT),
+            Err(error) => {
+                tracing::error!(?error, run = %row.id, "reading the bound task of a direct tool call failed: the run is ended");
+                Some(RUN_FAILED_TEXT)
+            }
+        };
+        if let Some(text) = text {
+            end_failed(deps, row.id, owner, task_id, &row.profile, text, guard).await;
+            return None;
+        }
+    }
     match resolve_scope_task(deps, row.id, task_id).await {
         Some((scope_task, budget_root)) => Some(background_context(row, nest, Some(scope_task), budget_root)),
         None => {
@@ -350,11 +368,12 @@ enum Ended {
 }
 
 /// Returns once, at a poll (`poll_interval`), the task row is no longer running (or is past its deadline) or the principal is not
+/// active, or (a task-bound direct tool call, `bound = Some((task, subject))`) the bound task is no longer running or its subject is not
 /// active: ONE query per poll. A database error decides nothing (the run goes on; it is retried next poll).
-async fn watch(deps: &TurnDeps, task_id: TaskId, principal: PrincipalId) {
+async fn watch(deps: &TurnDeps, task_id: TaskId, principal: PrincipalId, bound: Option<(Uuid, Uuid)>) {
     loop {
         tokio::time::sleep(deps.background.config.poll_interval).await;
-        match task::task_live_and_principal_active(&deps.pool, task_id, principal).await {
+        match task::bound_call_live(&deps.pool, task_id, principal, bound).await {
             Ok(false) => return,
             Ok(true) => {}
             Err(error) => tracing::warn!(?error, task = %task_id.0, "reading a background subagent's task row failed; retrying"),
@@ -571,7 +590,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
                 Ended::Done(Box::new(outcome))
             }
         }
-        () = watch(deps, task_id, ctx.principal) => Ended::Stopped,
+        () = watch(deps, task_id, ctx.principal, row.binding()) => Ended::Stopped,
         why = stop.stopped() => Ended::Lease(why),
     };
     // The run stays registered (so the heartbeat keeps renewing its row) until its final write returned: `complete_run` retries for up to
@@ -590,11 +609,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             guard.settle(false, "", 0, 0, 0);
         }
         // Stopped: the run future (and the trail holding its inner notices) was dropped, so they are lost (see the Done arm).
-        Ended::Stopped => {
-            let status = stopped_status(deps, task_id).await;
-            act.end(status, &guard.current_counts());
-            end_stopped(deps, row.id, owner, status, guard).await;
-        }
+        Ended::Stopped => end_watched_stop(deps, &row, owner, task_id, act, guard).await,
         Ended::Parked(mut outcome) => {
             let counts = outcome.counts;
             // The pending approval is announced inside `park`, into this entry (the run is registered): the entry ends after it (E6).
@@ -1059,6 +1074,18 @@ async fn complete_task_once(deps: &TurnDeps, profile: &str, run_id: Uuid, text: 
             None
         }
     }
+}
+
+/// The ending of a run its watcher stopped. A task-bound direct tool call whose own task still runs was stopped by its bound task (or
+/// subject): it ends failed with [`BOUND_TASK_ENDED_TEXT`] and completes its own task. Any other run ends as its task row says.
+async fn end_watched_stop(deps: &TurnDeps, row: &RunRow, owner: Uuid, task_id: TaskId, act: crate::activity::RunEntry, guard: &mut RunRowGuard) {
+    if row.binding().is_some() && task::task_live_and_principal_active(&deps.pool, task_id, PrincipalId(row.principal)).await.unwrap_or(false) {
+        act.end(RunStatus::Failed, &guard.current_counts());
+        return end_failed(deps, row.id, owner, task_id, &row.profile, BOUND_TASK_ENDED_TEXT, guard).await;
+    }
+    let status = stopped_status(deps, task_id).await;
+    act.end(status, &guard.current_counts());
+    end_stopped(deps, row.id, owner, status, guard).await;
 }
 
 /// The run's row ends because its task row ended: no completion (the task already ended), no result. Owner-conditional; metrics only when

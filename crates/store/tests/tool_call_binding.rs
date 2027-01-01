@@ -218,7 +218,7 @@ async fn a_bound_call_copies_the_tasks_scope_and_root_and_records_the_subject() 
     assert_eq!(run.binding(), Some((t.id.0, w.subject)));
     // Candidate lookup: case-insensitive, of that capability only.
     let found = task::bound_candidate(&w.pool, "echo", "eng-1").await.unwrap();
-    assert_eq!(found.map(|f| (f.0, f.1)), Some((t.id.0, w.subject)));
+    assert_eq!(found, Some((t.id.0, w.subject, "Eng-1".to_string())), "matched case-insensitively, the stored spelling returned");
     assert!(task::bound_candidate(&w.pool, "other", "Eng-1").await.unwrap().is_none());
 }
 

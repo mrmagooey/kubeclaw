@@ -1178,6 +1178,12 @@ enum ToolCallAction {
         /// Let a tool that needs approval park the call for a decision on `/v1/approvals` (otherwise such a tool is not available).
         #[arg(long)]
         approvals: bool,
+        /// Bind the call to a running task of this capability (with `--bound-task`; needs `invoke task_call:<capability>`).
+        #[arg(long, requires = "bound_task")]
+        bound_task_capability: Option<String>,
+        /// The external id of the task to bind the call to (with `--bound-task-capability`).
+        #[arg(long, requires = "bound_task_capability")]
+        bound_task: Option<String>,
         /// Make the start idempotent: the same key returns the same call (1 to 128 visible ASCII characters).
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -1233,8 +1239,9 @@ enum ToolCallAction {
     },
 }
 
-/// The `POST /v1/tool-calls` body: `deadline_secs` and `approvals` only when given. `arguments` must be a JSON object.
-fn tool_call_start_body(tool: &str, arguments: &str, deadline_secs: Option<u64>, approvals: bool) -> anyhow::Result<serde_json::Value> {
+/// The `POST /v1/tool-calls` body: `deadline_secs`, `approvals` and `bound_task` (`(capability, external_id)`) only when given.
+/// `arguments` must be a JSON object.
+fn tool_call_start_body(tool: &str, arguments: &str, deadline_secs: Option<u64>, approvals: bool, bound_task: Option<(&str, &str)>) -> anyhow::Result<serde_json::Value> {
     let arguments: serde_json::Value = serde_json::from_str(arguments).context("--arguments is not JSON")?;
     anyhow::ensure!(arguments.is_object(), "--arguments must be a JSON object");
     let mut body = serde_json::json!({"tool": tool, "arguments": arguments});
@@ -1243,6 +1250,9 @@ fn tool_call_start_body(tool: &str, arguments: &str, deadline_secs: Option<u64>,
     }
     if approvals {
         body["approvals"] = serde_json::json!(true);
+    }
+    if let Some((capability, external_id)) = bound_task {
+        body["bound_task"] = serde_json::json!({"capability": capability, "external_id": external_id});
     }
     Ok(body)
 }
@@ -3894,8 +3904,9 @@ async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, a
 /// The `tool-call` commands (`/v1/tool-calls`): each prints the JSON view of the call.
 async fn tool_call_command(client: &reqwest::Client, base: &str, limit: Option<u32>, action: ToolCallAction) -> anyhow::Result<()> {
     match action {
-        ToolCallAction::Start { tool, arguments, deadline_secs, approvals, idempotency_key, wait, token: TokenArg { token } } => {
-            let body = tool_call_start_body(&tool, &arguments, deadline_secs, approvals)?;
+        ToolCallAction::Start { tool, arguments, deadline_secs, approvals, bound_task_capability, bound_task, idempotency_key, wait, token: TokenArg { token } } => {
+            let bound = bound_task_capability.as_deref().zip(bound_task.as_deref());
+            let body = tool_call_start_body(&tool, &arguments, deadline_secs, approvals, bound)?;
             let (_, mut view) =
                 run_request(client, reqwest::Method::POST, v1_url(base, &["tool-calls"])?, &token, Some(&body), idempotency_key.as_deref()).await?;
             if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
@@ -8731,17 +8742,29 @@ mod tests {
         };
         assert!(bad(&[]), "no tool");
         assert!(bad(&["--tool", "t", "--wait", "26"]), "wait over 25");
+        assert!(bad(&["--tool", "t", "--bound-task", "E-1"]), "a bound task needs its capability");
+        assert!(bad(&["--tool", "t", "--bound-task-capability", "echo"]), "a capability needs the bound task");
+        let ToolCallAction::Start { bound_task_capability, bound_task, .. } =
+            parse_tool_call(&["start", "--tool", "t", "--bound-task-capability", "echo", "--bound-task", "E-1"])
+        else {
+            panic!("not start")
+        };
+        assert_eq!((bound_task_capability.as_deref(), bound_task.as_deref()), (Some("echo"), Some("E-1")));
     }
 
     #[test]
     fn tool_call_start_body_takes_an_object_and_omits_absent_options() {
-        assert_eq!(tool_call_start_body("t", "{}", None, false).unwrap(), serde_json::json!({"tool": "t", "arguments": {}}));
+        assert_eq!(tool_call_start_body("t", "{}", None, false, None).unwrap(), serde_json::json!({"tool": "t", "arguments": {}}));
         assert_eq!(
-            tool_call_start_body("t", r#"{"a":1}"#, Some(90), true).unwrap(),
+            tool_call_start_body("t", r#"{"a":1}"#, Some(90), true, None).unwrap(),
             serde_json::json!({"tool": "t", "arguments": {"a": 1}, "deadline_secs": 90, "approvals": true})
         );
+        assert_eq!(
+            tool_call_start_body("t", "{}", None, false, Some(("echo", "Eng-1"))).unwrap(),
+            serde_json::json!({"tool": "t", "arguments": {}, "bound_task": {"capability": "echo", "external_id": "Eng-1"}})
+        );
         for not_an_object in ["[1]", "\"x\"", "not json"] {
-            assert!(tool_call_start_body("t", not_an_object, None, false).is_err(), "{not_an_object}");
+            assert!(tool_call_start_body("t", not_an_object, None, false, None).is_err(), "{not_an_object}");
         }
         assert_eq!(tool_call_get_url("http://x", &ID.parse().unwrap(), 0).unwrap().as_str(), format!("http://x/v1/tool-calls/{ID}"));
         assert_eq!(tool_call_get_url("http://x", &ID.parse().unwrap(), 7).unwrap().as_str(), format!("http://x/v1/tool-calls/{ID}?wait=7"));

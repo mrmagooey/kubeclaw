@@ -27,7 +27,7 @@ use super::{
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
-use kubeclaw_store::agent_run::{self, ApiRun, ApiRunState, NewRun, RunStatus, StartedBy};
+use kubeclaw_store::agent_run::{self, ApiRun, ApiRunState, BoundTask, NewRun, RunStatus, StartedBy};
 use kubeclaw_store::conversation::{self, ApiConversation, ConversationId};
 use kubeclaw_store::registry::{API_CHANNEL_INSTANCE, API_CHANNEL_TYPE};
 use kubeclaw_store::task::{self, CreateOutcome, NewTask};
@@ -44,6 +44,13 @@ pub const API_RUN_NAMESPACE: Uuid = Uuid::from_u128(0x6b1f_0c52_8a3e_5d47_9e21_4
 pub const API_RUNS_RESOURCE: &str = "api:agent_runs";
 /// The resource a direct tool call (`POST /v1/tool-calls`) needs, for the user and in the API channel's ceiling.
 pub const API_TOOL_CALLS_RESOURCE: &str = "api:tool_calls";
+/// The resource kind a task-bound direct tool call needs (`invoke task_call:<capability>`, for the user and in the API channel's
+/// ceiling; docs/specs/2027-01-01-v2-task-bound-tool-calls.md D2). Nothing grants it by default.
+pub const TASK_CALL_KIND: &str = "task_call";
+/// The text of the 403 `task_not_permitted`.
+pub const TASK_NOT_PERMITTED_TEXT: &str = "this account may not bind tool calls to that capability's tasks";
+/// The text of the 404 `not_found` (`field: bound_task`): one text for an unknown, ended, foreign or disabled-owner task.
+pub const BOUND_TASK_NOT_FOUND_TEXT: &str = "no running task of that capability has this external id";
 
 /// The text of the 403 for a start the user or the channel's ceiling does not allow.
 pub const NOT_PERMITTED_TEXT: &str = "this account may not start agent runs through the API";
@@ -105,12 +112,19 @@ pub enum ApiRefusal {
     StartBusy,
     /// 503 `agent_run_api_unavailable`: the `kubeclaw-api` instance does not exist.
     Unavailable,
+    /// 403 `task_not_permitted`: a task-bound direct tool call whose caller lacks `invoke task_call:<capability>` (user or ceiling; the
+    /// deny row is written), or binds to another user's task without being an integration user.
+    TaskNotPermitted,
+    /// 404 `not_found` (`field: bound_task`): no running capability task of that capability has that external id (or its user is not an
+    /// active human user), also when it stopped between the check and the insert. Nothing was written.
+    BoundTaskNotFound,
 }
 
 impl ApiRefusal {
     pub fn status(&self) -> u16 {
         match self {
-            ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable => 403,
+            ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable | ApiRefusal::TaskNotPermitted => 403,
+            ApiRefusal::BoundTaskNotFound => 404,
             ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => {
                 409
             }
@@ -130,6 +144,8 @@ impl ApiRefusal {
             ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => "request_in_progress",
             ApiRefusal::StartBusy => "start_busy",
             ApiRefusal::Unavailable => "agent_run_api_unavailable",
+            ApiRefusal::TaskNotPermitted => "task_not_permitted",
+            ApiRefusal::BoundTaskNotFound => "not_found",
         }
     }
 
@@ -144,13 +160,18 @@ impl ApiRefusal {
             ApiRefusal::StartInProgress => START_IN_PROGRESS_TEXT.to_string(),
             ApiRefusal::StartBusy => START_BUSY_TEXT.to_string(),
             ApiRefusal::Unavailable => UNAVAILABLE_TEXT.to_string(),
+            ApiRefusal::TaskNotPermitted => TASK_NOT_PERMITTED_TEXT.to_string(),
+            ApiRefusal::BoundTaskNotFound => BOUND_TASK_NOT_FOUND_TEXT.to_string(),
         }
     }
 
     /// The `kubeclaw_agent_api_runs_total` outcome of this refusal.
     pub fn metric_outcome(&self) -> &'static str {
         match self {
-            ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable => "denied",
+            ApiRefusal::NotPermitted
+            | ApiRefusal::AgentNotAvailable
+            | ApiRefusal::TaskNotPermitted
+            | ApiRefusal::BoundTaskNotFound => "denied",
             ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => {
                 "conflict"
             }
@@ -306,6 +327,14 @@ impl TurnAgentLauncher {
         if !authorize_start(deps.policy.as_ref(), principal, resource).await? {
             return Ok(Refused(ApiRefusal::NotPermitted));
         }
+        // 2b. A task-bound call also needs `invoke task_call:<capability>` (user AND ceiling, audited), checked BEFORE any task row is read,
+        // so the existence of a task is only ever revealed to a holder of the grant.
+        if let Some(bound) = &start.bound_task {
+            let resource = format!("{TASK_CALL_KIND}:{}", bound.capability);
+            if !authorize_start(deps.policy.as_ref(), principal, &resource).await? {
+                return Ok(Refused(ApiRefusal::TaskNotPermitted));
+            }
+        }
 
         // From here to the `agent_run` insert the principal's starts are serialized by a session advisory lock on a dedicated connection: the
         // API cap count, the headroom read, the same-key race and the conversation cleanup are exact against another API start of the
@@ -399,8 +428,16 @@ impl TurnAgentLauncher {
                 return Ok(outcome);
             }
         }
+        // 3b. The bound task of a task-bound call, after the idempotency step (a replay is served even when the task has ended since) and
+        // before anything is spent. Read-only: the start transaction re-checks it under its locks.
+        let bound = match self.resolve_binding(principal, start).await? {
+            Ok(bound) => bound,
+            Err(refusal) => return Ok(Refused(refusal)),
+        };
+        // The subject of a bound call is charged the API cap and the start quotas; every authorization stays the key user's.
+        let subject = bound.as_ref().map(|b| PrincipalId(b.subject));
         // 4 to 7. Profile, mode and model; the API cap; the task caps (read-only); the `agent_run` quota; the tools the run may call.
-        let adm = match admit_for_api(deps, ctx, start, run_id).await? {
+        let adm = match admit_for_api(deps, ctx, start, run_id, subject).await? {
             ApiAdmit::Admitted(adm) => *adm,
             ApiAdmit::NotAvailable => return Ok(Refused(ApiRefusal::AgentNotAvailable)),
             ApiAdmit::TooManyRuns => return Ok(Refused(ApiRefusal::TooManyRuns)),
@@ -413,24 +450,8 @@ impl TurnAgentLauncher {
 
         // 8. `task_create` quota. Charged like any task start, and refused here, before the task row, so nothing is burned. Every read-only
         // refusal (profile, caps, headroom) came before the first token of any quota was taken.
-        match quota::check_and_consume(
-            &deps.pool,
-            &principal,
-            Some(API_CHANNEL_INSTANCE),
-            QuotaKind::TaskCreate,
-        )
-        .await?
-        {
-            QuotaDecision::Allow => {}
-            QuotaDecision::Exceeded { retry_after_secs } => {
-                let text = quota::exceeded_message("task_create", retry_after_secs);
-                return Ok(Refused(ApiRefusal::Quota(text)));
-            }
-            QuotaDecision::AnonymousDenied => {
-                return Ok(Refused(ApiRefusal::Quota(
-                    quota::ANONYMOUS_DENIED_MESSAGE.to_string(),
-                )))
-            }
+        if let Some(refusal) = task_create_quota(deps, subject.unwrap_or(principal)).await? {
+            return Ok(Refused(refusal));
         }
 
         // 9. (The headroom read, the per-user running cap and the global cap, runs inside admission, before the `agent_run` quota.)
@@ -451,36 +472,64 @@ impl TurnAgentLauncher {
             }
         };
 
-        // 11. The task row. `refuse` stays `None`: every refusal was decided above.
+        // 11. The task row (and, for a bound call, the run row in the same transaction). `refuse` stays `None`: every refusal was decided
+        // above.
         let origin_turn = format!("api:{run_id}");
         let external_id = task::agent_external_id(run_id);
         let description = crate::task::agent::agent_description(&adm.profile.name, &adm.task);
-        let created = task::create_task_for_turn(
-            &deps.pool,
-            &NewTask {
-                chain_depth: 0,
-                source: "agent",
-                id: Some(run_id),
-                global_cap: Some(i64::from(limits.max_background)),
-                capability: &adm.profile.name,
-                external_id: &external_id,
-                principal,
-                channel_instance: API_CHANNEL_INSTANCE,
-                conversation_ref: &ctx.conversation_ref,
-                conversation_id,
-                origin_turn_id: &origin_turn,
-                description: &description,
-                deadline_seconds,
-                refuse: None,
-                origin_tool: Some(START_AGENT_TOOL),
-                parent: None,
-                scope_from: None,
-                budget: None,
-                max_running_per_principal: limit,
-            },
-            None, // class X: started by an API key, no owning turn, so no fence
-        )
-        .await;
+        let new_run = NewRun {
+            chain_depth: 0,
+            started_by: StartedBy::Api,
+            started_via: None,
+            approval_reachable: start.approvals,
+            run_depth: 0,
+            parent_run_id: None,
+            api_key,
+            id: Some(run_id),
+            profile: adm.profile.name.clone(),
+            mode: "background".to_string(),
+            principal: principal.0,
+            conversation_id,
+            channel_instance_id: API_CHANNEL_INSTANCE.to_string(),
+            conversation_ref: ctx.conversation_ref.clone(),
+            parent_turn_id: origin_turn.clone(),
+            parent_tool_use_id: String::new(),
+            task_id: Some(run_id),
+            status: RunStatus::Pending,
+            profile_snapshot: profile_snapshot(&adm.profile),
+            effective_tools: json!(adm.effective),
+            model: adm.profile.model.clone(),
+            task_text: adm.task.clone(),
+            attachments: Vec::new(),
+        };
+        let new_task = NewTask {
+            chain_depth: 0,
+            source: "agent",
+            id: Some(run_id),
+            global_cap: Some(i64::from(limits.max_background)),
+            capability: &adm.profile.name,
+            external_id: &external_id,
+            principal,
+            channel_instance: API_CHANNEL_INSTANCE,
+            conversation_ref: &ctx.conversation_ref,
+            conversation_id,
+            origin_turn_id: &origin_turn,
+            description: &description,
+            deadline_seconds,
+            refuse: None,
+            origin_tool: Some(START_AGENT_TOOL),
+            parent: None,
+            scope_from: bound.as_ref().map(|b| b.task),
+            budget: None,
+            max_running_per_principal: limit,
+        };
+        let created = match &bound {
+            Some(b) => {
+                let (owner, lease) = (deps.background.instance_id(), deps.background.agent_lease());
+                task::create_bound_task_with_run(&deps.pool, &new_task, &new_run, owner, lease, b).await
+            }
+            None => task::create_task_for_turn(&deps.pool, &new_task, None).await, // class X: started by an API key, no owning turn, so no fence
+        };
         let row = match created {
             Ok(CreateOutcome::Created(row)) => row,
             // A concurrent start with the same key won the id. The conversation is the winner's (the ref is the same): never removed here.
@@ -502,6 +551,11 @@ impl TurnAgentLauncher {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
                 return Ok(Refused(lost_cap_refusal(key_sent, limit)));
             }
+            // The bound task stopped (or its user was disabled) after the check: nothing was written, the key is not burned.
+            Ok(CreateOutcome::ParentNotRunning) if bound.is_some() => {
+                drop_created_conversation(deps, conversation_id, created_conversation).await;
+                return Ok(Refused(ApiRefusal::BoundTaskNotFound));
+            }
             Ok(refused) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
                 return Ok(Refused(capacity_refusal(&refused)));
@@ -512,63 +566,18 @@ impl TurnAgentLauncher {
             }
         };
 
-        // 12. The `pending` run row. Dropped armed (a failure, or this request's future dropped) the guard cancels the task, so a task
-        // with no run never lingers to its deadline.
-        let mut cleanup = StartGuard {
-            pool: deps.pool.clone(),
-            task: row.id,
-            armed: true,
-        };
-        let new_run = NewRun {
-            chain_depth: 0,
-            started_by: StartedBy::Api,
-            started_via: None,
-            approval_reachable: start.approvals,
-            run_depth: 0,
-            parent_run_id: None,
-            api_key,
-            id: Some(run_id),
-            profile: adm.profile.name.clone(),
-            mode: "background".to_string(),
-            principal: principal.0,
-            conversation_id,
-            channel_instance_id: API_CHANNEL_INSTANCE.to_string(),
-            conversation_ref: ctx.conversation_ref.clone(),
-            parent_turn_id: origin_turn.clone(),
-            parent_tool_use_id: String::new(),
-            task_id: Some(row.id.0),
-            status: RunStatus::Pending,
-            profile_snapshot: profile_snapshot(&adm.profile),
-            effective_tools: json!(adm.effective),
-            model: adm.profile.model.clone(),
-            task_text: adm.task.clone(),
-            attachments: Vec::new(),
-        };
-        let inserted = agent_run::insert(
-            &deps.pool,
-            &new_run,
-            deps.background.instance_id(),
-            deps.background.agent_lease(),
-            None, // class X: started by an API key, no owning turn
-        )
-        .await;
-        if let Err(error) = inserted {
-            tracing::error!(?error, run = %run_id, "inserting the pending agent_run row of an API run failed; the task is cancelled");
-            // Cancelled here (not left to the guard's detached task) so the conversation below is removed after the task stopped.
-            cleanup.armed = false;
-            if let Err(error) =
-                task::cancel_task_system(&deps.pool, row.id, "agent_start_failed").await
-            {
-                tracing::warn!(?error, task = %row.id.0, "could not cancel the task of a failed API run start");
-            }
-            drop_created_conversation(deps, conversation_id, created_conversation).await;
-            anyhow::bail!("inserting the agent_run row of an API run failed");
+        // 12. The `pending` run row of an unbound start (a bound start inserted it with its task).
+        if bound.is_none() {
+            insert_api_run(deps, &row, &new_run, conversation_id, created_conversation).await?;
         }
-        cleanup.armed = false;
 
         // 13. Audited like a model start; no activity tap (`report_task_started`): the origin turn `api:<id>` has no entry, and the run opens
-        // its own activity entry when it executes.
-        crate::task::audit_task(&deps.pool, &row, "allow", "task created").await;
+        // its own activity entry when it executes. A bound call's row names the bound task and the subject by id only.
+        let audit = match &bound {
+            Some(b) => format!("task created (bound to task {}, subject {})", b.task, b.subject),
+            None => "task created".to_string(),
+        };
+        crate::task::audit_task(&deps.pool, &row, "allow", &audit).await;
         deps.background.wake_agents();
         // The response view of a fresh run needs no further read to succeed: the row is read back for its database-assigned values, but
         // a failed read after the run exists must not turn into a 500, so the view falls back to one built from the insert's inputs.
@@ -576,10 +585,43 @@ impl TurnAgentLauncher {
             Ok(Some(run)) => run,
             other => {
                 tracing::warn!(?other, run = %run_id, "reading back the run just started failed; answering from the insert's inputs");
-                ApiRun::fresh(&new_run, run_id, row.created_at, row.deadline_at)
+                ApiRun::fresh(&new_run, run_id, row.created_at, row.deadline_at).with_binding(bound.as_ref())
             }
         };
         Ok(ApiStartOutcome::Started(Box::new(run)))
+    }
+
+    /// Step 3b: the bound task of a task-bound direct tool call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D2 rules 2 to 4).
+    /// `Ok(None)` for an unbound start. No task is bindable unless it is a running capability task of the named capability owned by an
+    /// active human user (one 404 for every other case); another user's task needs the caller to be an integration user (403).
+    async fn resolve_binding(
+        &self,
+        principal: PrincipalId,
+        start: &ApiStart,
+    ) -> anyhow::Result<Result<Option<BoundTask>, ApiRefusal>> {
+        let Some(wanted) = &start.bound_task else {
+            return Ok(Ok(None));
+        };
+        let pool = &self.deps.pool;
+        let Some((task, subject, external_id)) =
+            task::bound_candidate(pool, &wanted.capability, &wanted.external_id).await?
+        else {
+            return Ok(Err(ApiRefusal::BoundTaskNotFound));
+        };
+        if subject != principal.0 {
+            let integration = kubeclaw_store::rbac::username_and_integration(pool, principal.0)
+                .await?
+                .is_some_and(|(_, integration)| integration);
+            if !integration {
+                return Ok(Err(ApiRefusal::TaskNotPermitted));
+            }
+        }
+        Ok(Ok(Some(BoundTask {
+            task,
+            subject,
+            capability: wanted.capability.clone(),
+            external_id,
+        })))
     }
 
     /// The loser of the `create_task` race: the winner inserts its `agent_run` row a moment after the task. Three reads, 100 ms apart; a
@@ -615,6 +657,68 @@ pub fn lost_cap_refusal(key_sent: bool, limit: i64) -> ApiRefusal {
         text.push_str("; this Idempotency-Key is used up, so a retry needs a new Idempotency-Key");
     }
     ApiRefusal::Capacity(text)
+}
+
+/// Step 8: the `task_create` quota of `charged` (the key user, or a task-bound call's subject). `Some` is the refusal; nothing was written.
+async fn task_create_quota(
+    deps: &TurnDeps,
+    charged: PrincipalId,
+) -> anyhow::Result<Option<ApiRefusal>> {
+    Ok(
+        match quota::check_and_consume(
+            &deps.pool,
+            &charged,
+            Some(API_CHANNEL_INSTANCE),
+            QuotaKind::TaskCreate,
+        )
+        .await?
+        {
+            QuotaDecision::Allow => None,
+            QuotaDecision::Exceeded { retry_after_secs } => Some(ApiRefusal::Quota(
+                quota::exceeded_message("task_create", retry_after_secs),
+            )),
+            QuotaDecision::AnonymousDenied => Some(ApiRefusal::Quota(
+                quota::ANONYMOUS_DENIED_MESSAGE.to_string(),
+            )),
+        },
+    )
+}
+
+/// Step 12 of an unbound start: the `pending` run row. Dropped armed (a failure, or this request's future dropped) the guard cancels the
+/// task, so a task with no run never lingers to its deadline.
+async fn insert_api_run(
+    deps: &TurnDeps,
+    row: &task::TaskRow,
+    new_run: &NewRun,
+    conversation_id: Uuid,
+    created_conversation: bool,
+) -> anyhow::Result<()> {
+    let mut cleanup = StartGuard {
+        pool: deps.pool.clone(),
+        task: row.id,
+        armed: true,
+    };
+    let inserted = agent_run::insert(
+        &deps.pool,
+        new_run,
+        deps.background.instance_id(),
+        deps.background.agent_lease(),
+        None, // class X: started by an API key, no owning turn
+    )
+    .await;
+    if let Err(error) = inserted {
+        tracing::error!(?error, run = %row.id.0, "inserting the pending agent_run row of an API run failed; the task is cancelled");
+        // Cancelled here (not left to the guard's detached task) so the conversation below is removed after the task stopped.
+        cleanup.armed = false;
+        if let Err(error) = task::cancel_task_system(&deps.pool, row.id, "agent_start_failed").await
+        {
+            tracing::warn!(?error, task = %row.id.0, "could not cancel the task of a failed API run start");
+        }
+        drop_created_conversation(deps, conversation_id, created_conversation).await;
+        anyhow::bail!("inserting the agent_run row of an API run failed");
+    }
+    cleanup.armed = false;
+    Ok(())
 }
 
 fn outcome_label(outcome: &ApiStartOutcome) -> &'static str {
@@ -754,9 +858,11 @@ mod tests {
             ApiRefusal::StartInProgress,
             ApiRefusal::StartBusy,
             ApiRefusal::Unavailable,
+            ApiRefusal::TaskNotPermitted,
+            ApiRefusal::BoundTaskNotFound,
         ];
         for r in all {
-            assert!(matches!(r.status(), 403 | 409 | 429 | 503), "{r:?}");
+            assert!(matches!(r.status(), 403 | 404 | 409 | 429 | 503), "{r:?}");
             assert!(!r.code().is_empty() && !r.text().is_empty(), "{r:?}");
             assert!(
                 run_metrics::API_OUTCOMES.contains(&r.metric_outcome()),

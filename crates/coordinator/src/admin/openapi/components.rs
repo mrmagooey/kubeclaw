@@ -152,6 +152,12 @@ fn agent_run_item() -> Value {
 fn tool_call_item() -> Value {
     let mut p = run_base();
     p.push(("tool", nullable(string())));
+    // A task-bound call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the bound task and the subject's id; `null` when unbound.
+    p.push((
+        "bound_task",
+        nullable(obj(vec![("capability", string()), ("external_id", string())])),
+    ));
+    p.push(("subject", nullable(obj(vec![("id", uuid())]))));
     obj(p)
 }
 

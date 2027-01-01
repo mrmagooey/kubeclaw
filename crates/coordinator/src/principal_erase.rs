@@ -146,6 +146,16 @@ async fn flag_principal_turns(pool: &sqlx::PgPool, target: PrincipalId, actor: P
 /// conversation behind its turn slot, removes per-user services and secret values through the secret lifecycle, runs the transactional
 /// rest (`erase_principal_rows`, audited with the actor's `via`), then the post-commit announcements and warm-pod and PVC deletes.
 /// The one audit row per call: the store writes it when it erased something, otherwise this function does.
+/// `egress::erase_runs_of_subject` in its own transaction: the egress rows of the direct tool calls bound to `subject`'s tasks.
+async fn erase_bound_egress(pool: &sqlx::PgPool, subject: uuid::Uuid) -> Result<u64, EraseError> {
+    let mut tx = pool.begin().await.map_err(internal)?;
+    let removed = kubeclaw_store::egress::erase_runs_of_subject(&mut tx, subject)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok(removed)
+}
+
 pub async fn erase_principal(
     deps: &EraseDeps,
     target: PrincipalId,
@@ -172,10 +182,17 @@ pub async fn erase_principal(
     let by = actor.canceller();
     deps.turns.cancel_principal(target, by.clone());
     flag_principal_turns(pool, target, actor_id).await;
-    let running: Vec<uuid::Uuid> =
+    let mut running: Vec<uuid::Uuid> =
         kubeclaw_store::task::running_task_ids_of_principal(pool, target_uuid)
             .await
             .map_err(internal)?;
+    // The direct tool calls bound to the target's tasks (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D6): their own tasks are the
+    // key user's, and they are stopped the same way; their runs stop through their watchers.
+    running.extend(
+        kubeclaw_store::agent_run::running_bound_task_ids_of_subject(pool, target_uuid)
+            .await
+            .map_err(internal)?,
+    );
     for id in running {
         let id = kubeclaw_store::task::TaskId(id);
         // The user's data is being erased: close the capability notice BEFORE the cancel, so the leader never finds a
@@ -196,7 +213,12 @@ pub async fn erase_principal(
         }
     }
 
-    // Owned conversations and the principal's own direct conversations: the #50 erase, one transaction each, behind the slot-acquire loop.
+    // The egress rows of the calls bound to the target's tasks, while their run rows still name them (the conversation erase below removes
+    // the runs).
+    let bound_egress_removed = erase_bound_egress(pool, target_uuid).await?;
+
+    // Owned conversations and the principal's own direct conversations (and the conversations of the calls bound to the target's tasks):
+    // the #50 erase, one transaction each, behind the slot-acquire loop.
     let mut conversations_erased = 0u64;
     let also = deps
         .request_conversation
@@ -287,13 +309,14 @@ pub async fn erase_principal(
     }
 
     // The transactional rest (tasks, schedules, keys, quota, memberships, bindings, labels).
-    let c = match erase_principal_rows(pool, target_uuid, actor_id, actor.via()).await {
+    let mut c = match erase_principal_rows(pool, target_uuid, actor_id, actor.via()).await {
         Ok(c) => c,
         Err(PrincipalEraseError::NotDisabled) => return Err(EraseError::NotDisabled),
         Err(PrincipalEraseError::NotFound) => return Err(EraseError::NotFound),
         Err(PrincipalEraseError::Protected) => return Err(EraseError::Protected),
         Err(PrincipalEraseError::Db(e)) => return Err(EraseError::Internal(e)),
     };
+    c.egress_rows_removed += bound_egress_removed;
     crate::turn::approval_row::announce_erased_approvals(pool, &deps.turns, &c.cancelled_approvals)
         .await;
     if let Some(jobs) = &deps.jobs {

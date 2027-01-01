@@ -1201,3 +1201,160 @@ async fn erase_scrubs_the_users_rationale_and_reports_the_count_and_a_rerun_repo
     let again = erase(&client, addr, &token, "victim-r").await.json::<Value>().await.unwrap();
     assert_eq!(again["rationale_scrubbed"], 0, "{again}");
 }
+
+/// A task-bound direct tool call of `key` bound to `bound` (docs/specs/2027-01-01-v2-task-bound-tool-calls.md), started through the
+/// store's one transaction: its own API conversation, task and pending run. `ended`: the call's task and run have ended.
+async fn bound_call(pool: &PgPool, key: PrincipalId, bound: &kubeclaw_store::agent_run::BoundTask, ended: bool) -> Uuid {
+    use kubeclaw_store::agent_run::{NewRun, RunStatus, StartedBy, TOOL_CALL_PROFILE};
+    use kubeclaw_store::registry::API_CHANNEL_INSTANCE;
+    use kubeclaw_store::task::{self, CreateOutcome, NewTask};
+    let id = Uuid::new_v4();
+    let cref = format!("run:{id}");
+    let conv = match kubeclaw_store::conversation::create_api_conversation(pool, API_CHANNEL_INSTANCE, &cref, key.0).await.unwrap() {
+        kubeclaw_store::conversation::ApiConversation::Created(c) => c,
+        other => panic!("{other:?}"),
+    };
+    let ext = task::agent_external_id(id);
+    let new = NewTask {
+        chain_depth: 0,
+        source: "agent",
+        id: Some(id),
+        global_cap: Some(100),
+        capability: TOOL_CALL_PROFILE,
+        external_id: &ext,
+        principal: key,
+        channel_instance: API_CHANNEL_INSTANCE,
+        conversation_ref: &cref,
+        conversation_id: conv,
+        origin_turn_id: "api:x",
+        description: "subagent call with SECRET-ARG",
+        deadline_seconds: 600,
+        refuse: None,
+        origin_tool: Some(task::AGENT_ORIGIN_TOOL),
+        parent: None,
+        scope_from: Some(bound.task),
+        budget: None,
+        max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    };
+    let run = NewRun {
+        id: Some(id),
+        profile: TOOL_CALL_PROFILE.into(),
+        mode: "background".into(),
+        principal: key.0,
+        conversation_id: conv,
+        channel_instance_id: API_CHANNEL_INSTANCE.into(),
+        conversation_ref: cref.clone(),
+        parent_turn_id: "api:x".into(),
+        parent_tool_use_id: String::new(),
+        task_id: Some(id),
+        status: RunStatus::Pending,
+        profile_snapshot: json!({"name": TOOL_CALL_PROFILE}),
+        effective_tools: json!(["plain"]),
+        model: None,
+        task_text: "SECRET-ARG".into(),
+        chain_depth: 0,
+        attachments: vec![],
+        started_by: StartedBy::Api,
+        started_via: None,
+        approval_reachable: false,
+        run_depth: 0,
+        parent_run_id: None,
+        api_key: None,
+    };
+    let out = task::create_bound_task_with_run(pool, &new, &run, Uuid::new_v4(), Duration::from_secs(60), bound).await.unwrap();
+    assert!(matches!(out, CreateOutcome::Created(_)), "{out:?}");
+    if ended {
+        sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:x', cancel_reason = 'cancelled' WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_run SET status = 'cancelled', ended_at = now() WHERE id = $1").bind(id).execute(pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO egress_workload (job_id, principal, agent_run_id) VALUES ($1, $2, $3)")
+        .bind(Uuid::new_v4())
+        .bind(key.0)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn erasing_the_subject_erases_calls_bound_to_its_tasks() {
+    use kubeclaw_store::task::{self, CreateOutcome, NewTask};
+    let (pool, _c) = test_pool().await;
+    kubeclaw_store::registry::ensure_api_channel(&pool).await.unwrap();
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim", "correct-horse-battery-318").await;
+    let key = seed_local_user(&pool, "integration", "correct-horse-battery-319").await;
+    let c = kubeclaw_store::conversation::load_or_create_conversation(&pool, "c1", "eng").await.unwrap();
+    let engagement = NewTask {
+        chain_depth: 0,
+        source: "capability",
+        id: None,
+        global_cap: None,
+        capability: "echo",
+        external_id: "Eng-1",
+        principal: victim,
+        channel_instance: "c1",
+        conversation_ref: "eng",
+        conversation_id: c.0,
+        origin_turn_id: "turn-1",
+        description: "engagement",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: None,
+        scope_from: None,
+        budget: None,
+        max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    };
+    let CreateOutcome::Created(t) = task::create_task(&pool, &engagement).await.unwrap() else { panic!("created") };
+    let bound = kubeclaw_store::agent_run::BoundTask { task: t.id.0, subject: victim.0, capability: "echo".into(), external_id: "Eng-1".into() };
+    let ended = bound_call(&pool, key, &bound, true).await;
+    let running = bound_call(&pool, key, &bound, false).await;
+    // The key user's own unbound call: a run of the same shape without the binding.
+    let own_conv = conv(&pool, "own", Some(key)).await;
+    let own = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, \
+            parent_tool_use_id, status, profile_snapshot, effective_tools, task_text, started_by) \
+         VALUES ($1, 'kubeclaw-tool-call', 'background', $2, $3, 'c1', 'own', 't', '', 'completed', '{}'::jsonb, '[]'::jsonb, 'x', 'api')",
+    )
+    .bind(own)
+    .bind(key.0)
+    .bind(own_conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let convs: Vec<Uuid> = sqlx::query_scalar("SELECT conversation_id FROM agent_run WHERE subject_principal = $1")
+        .bind(victim.0)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(convs.len(), 2);
+    set_status(&pool, "victim", "disabled").await;
+    let addr = spawn_admin(pool.clone(), Arc::new(TurnControl::default()), Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    assert_eq!(erase(&client, addr, &token, "victim").await.status(), reqwest::StatusCode::OK);
+    for c in &convs {
+        assert_eq!(n(&pool, "SELECT count(*) FROM conversation WHERE id = $1", *c).await, 0, "the call's conversation is erased");
+    }
+    for id in [ended, running] {
+        assert_eq!(n(&pool, "SELECT count(*) FROM agent_run WHERE id = $1", id).await, 0, "the bound run is gone");
+        assert_eq!(n(&pool, "SELECT count(*) FROM egress_workload WHERE agent_run_id = $1", id).await, 0, "its egress rows are gone");
+        assert_eq!(n(&pool, "SELECT count(*) FROM task WHERE id = $1 AND status = 'running'", id).await, 0, "its task is not running");
+        assert_eq!(
+            n(&pool, "SELECT count(*) FROM task WHERE id = $1 AND description LIKE '%SECRET-ARG%'", id).await,
+            0,
+            "its task is scrubbed"
+        );
+    }
+    assert_eq!(n(&pool, "SELECT count(*) FROM agent_run WHERE id = $1", own).await, 1, "the key user's own call is untouched");
+    // A second erase finds nothing of the calls left.
+    assert_eq!(erase(&client, addr, &token, "victim").await.status(), reqwest::StatusCode::OK);
+    assert_eq!(n(&pool, "SELECT count(*) FROM agent_run WHERE principal = $1", key.0).await, 1);
+}
