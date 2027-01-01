@@ -819,7 +819,9 @@ async fn one_person_holds_two_read_slots_across_the_user_and_admin_routes() {
     .await;
     // `reader` owns an export and may also read every export as an operator.
     let reader = common::delegated_http::uid(&w.pool, "reader").await;
-    let big = bytes(2 * 1024 * 1024);
+    // Larger than the loopback socket buffers (several MiB): a held response must not be able to finish into the buffers and release
+    // its read slot before the next request arrives.
+    let big = bytes(32 * 1024 * 1024);
     let id = seed(
         &w,
         reader,
@@ -882,7 +884,9 @@ async fn a_third_read_is_429_and_a_store_failure_is_502() {
         Duration::from_secs(30),
     )
     .await;
-    let big = bytes(2 * 1024 * 1024);
+    // Larger than the loopback socket buffers (several MiB): a held response must not be able to finish into the buffers and release
+    // its read slot before the next request arrives.
+    let big = bytes(32 * 1024 * 1024);
     let id = seed(
         &w,
         w.alice,
