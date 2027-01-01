@@ -1641,6 +1641,41 @@
             ],
             "type": "string"
           },
+          "last_approval": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "decided_at": {
+                    "$ref": "#/components/schemas/Timestamp"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "approved",
+                      "denied",
+                      "expired",
+                      "cancelled",
+                      "refused"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "outcome",
+                  "decided_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "model_calls": {
             "type": "integer"
           },
@@ -1733,6 +1768,7 @@
           "is_error",
           "task",
           "pending_approval_id",
+          "last_approval",
           "result",
           "result_source"
         ],
@@ -10973,6 +11009,41 @@
             ],
             "type": "string"
           },
+          "last_approval": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "decided_at": {
+                    "$ref": "#/components/schemas/Timestamp"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "approved",
+                      "denied",
+                      "expired",
+                      "cancelled",
+                      "refused"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "outcome",
+                  "decided_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pending_approval_id": {
             "oneOf": [
               {
@@ -11042,6 +11113,7 @@
           "tool",
           "arguments",
           "pending_approval_id",
+          "last_approval",
           "is_error",
           "result",
           "truncated"

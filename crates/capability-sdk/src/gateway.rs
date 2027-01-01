@@ -704,6 +704,17 @@ pub struct ParentTaskRef {
     pub external_id: String,
 }
 
+/// How a run's most recent approval request that is no longer pending ended ([`RunView::last_approval`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LastApproval {
+    /// The approval request's id.
+    pub id: String,
+    /// `approved`, `denied`, `expired`, `cancelled`, or `refused` (the park was refused by a limit).
+    pub outcome: String,
+    /// When it was decided, or when it expired (RFC 3339).
+    pub decided_at: String,
+}
+
 /// The run view. Unknown fields are kept in `extra`, so a newer coordinator never breaks an older SDK.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct RunView {
@@ -752,6 +763,10 @@ pub struct RunView {
     /// The approval a `waiting` run is parked on (the user decides it; the engine never can). `None` unless `status` is `waiting`.
     #[serde(default)]
     pub pending_approval_id: Option<String>,
+    /// How the run's most recent approval request that is no longer pending ended; `None` when there is none (or the coordinator is
+    /// older than this field).
+    #[serde(default)]
+    pub last_approval: Option<LastApproval>,
     /// Fields this SDK version does not know.
     #[serde(flatten)]
     pub extra: Map<String, Value>,

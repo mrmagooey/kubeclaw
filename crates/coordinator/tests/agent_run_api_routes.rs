@@ -530,6 +530,7 @@ async fn a_start_runs_to_completion_and_the_get_serves_the_report() {
         "user",
         "api_key",
         "pending_approval_id",
+        "last_approval",
         "task",
         "is_error",
         "result",

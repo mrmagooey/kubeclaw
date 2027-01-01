@@ -75,7 +75,7 @@ pub use fetch::{
 #[cfg(feature = "gateway")]
 pub use gateway::{
     AgentRuns, Cancelled, GatewayError, ListRuns, ListTasks, Notice, NoticeStatus, Notices,
-    ParentTaskRef, RunPage, RunView, StartRun, Started, TaskDelegation, TaskPage, TaskState, Tasks,
+    LastApproval, ParentTaskRef, RunPage, RunView, StartRun, Started, TaskDelegation, TaskPage, TaskState, Tasks,
     MAX_GATEWAY_BODY_BYTES, MAX_RUN_WAIT,
 };
 #[cfg(feature = "mint")]

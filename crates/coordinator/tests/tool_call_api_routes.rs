@@ -700,6 +700,7 @@ async fn a_gated_tool_parks_the_call_when_approvals_were_asked_and_a_cancel_ends
     .await
     .expect("the call never parked");
     assert!(parked["pending_approval_id"].is_string(), "{parked}");
+    assert!(parked["last_approval"].is_null(), "nothing decided yet: {parked}");
     assert_eq!(
         (
             parked["result"].clone(),
@@ -756,6 +757,12 @@ async fn a_gated_tool_parks_the_call_when_approvals_were_asked_and_a_cancel_ends
     .await
     .expect("the call never ended cancelled");
     assert_eq!(ended["is_error"], json!(true), "{ended}");
+    // The cancel ended the parked request: it is the call's last approval.
+    assert_eq!(
+        (ended["last_approval"]["id"].as_str(), ended["last_approval"]["outcome"].as_str()),
+        (Some(approval), Some("cancelled")),
+        "{ended}"
+    );
     assert_eq!(*w.llm.requests.lock().unwrap(), 0);
 }
 

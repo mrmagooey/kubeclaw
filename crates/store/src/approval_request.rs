@@ -922,6 +922,39 @@ pub struct DeclinedRequest {
     pub resolution: Option<String>,
 }
 
+/// How a run's most recent approval request that is no longer pending ended (the run views' `last_approval`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct LastApproval {
+    pub id: Uuid,
+    /// The stored state: `approved`, `denied`, `expired`, `cancelled` or `refused` (a capability run's park refused by a limit). A
+    /// `pending` row past `expires_at` reads `expired`.
+    pub outcome: String,
+    /// `decided_at`, or `expires_at` for a stale pending row.
+    pub decided_at: DateTime<Utc>,
+}
+
+/// [`LastApproval`] of each of `runs` that has one (one query for one or many runs; uses `approval_request_agent_run_idx`).
+pub async fn last_decided_for_runs(
+    pool: &PgPool,
+    runs: &[Uuid],
+) -> anyhow::Result<std::collections::HashMap<Uuid, LastApproval>> {
+    if runs.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(Uuid, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT DISTINCT ON (agent_run_id) agent_run_id, id, \
+                CASE WHEN state = 'pending' THEN 'expired' ELSE state END AS outcome, \
+                COALESCE(decided_at, expires_at) AS decided_at \
+           FROM approval_request \
+          WHERE agent_run_id = ANY($1) AND (state <> 'pending' OR expires_at <= now()) \
+          ORDER BY agent_run_id, created_at DESC, id DESC",
+    )
+    .bind(runs)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(run, id, outcome, decided_at)| (run, LastApproval { id, outcome, decided_at })).collect())
+}
+
 /// This run's `denied` and `expired` requests, oldest first: the per-run declined set is rebuilt from them at every start.
 pub async fn declined_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<DeclinedRequest>> {
     Ok(sqlx::query_as(
