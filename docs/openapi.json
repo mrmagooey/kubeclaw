@@ -10807,6 +10807,12 @@
           "needs_workspace": {
             "type": "boolean"
           },
+          "network": {
+            "description": "Declares that the tool needs an operator egress profile: the operator must bind this tool's name and image in the egress profiles file (INSTALL.md, Operating egress profiles); until a binding exists every call is refused with a clear reason. It cannot say what the pod may reach. Absent: the tool runs with broker-only egress (plus a profile if the operator binds it anyway).",
+            "enum": [
+              "profile"
+            ]
+          },
           "parallel_safe": {
             "description": "Calls to this tool may run concurrently with other opted-in calls of the same model reply (up to KUBECLAW_TURN_TOOL_CONCURRENCY per turn). Ignored for a tool that is background or approval-gated. Default false.",
             "type": "boolean"
@@ -11311,6 +11317,12 @@
           "needs_workspace": {
             "type": "boolean"
           },
+          "network": {
+            "description": "Declares that the tool needs an operator egress profile: the operator must bind this tool's name and image in the egress profiles file (INSTALL.md, Operating egress profiles); until a binding exists every call is refused with a clear reason. It cannot say what the pod may reach. Absent: the tool runs with broker-only egress (plus a profile if the operator binds it anyway).",
+            "enum": [
+              "profile"
+            ]
+          },
           "parallel_safe": {
             "description": "Calls to this tool may run concurrently with other opted-in calls of the same model reply (up to KUBECLAW_TURN_TOOL_CONCURRENCY per turn). Ignored for a tool that is background or approval-gated. Default false.",
             "type": "boolean"
@@ -11759,6 +11771,12 @@
           },
           "needs_workspace": {
             "type": "boolean"
+          },
+          "network": {
+            "description": "Declares that the tool needs an operator egress profile: the operator must bind this tool's name and image in the egress profiles file (INSTALL.md, Operating egress profiles); until a binding exists every call is refused with a clear reason. It cannot say what the pod may reach. Absent: the tool runs with broker-only egress (plus a profile if the operator binds it anyway).",
+            "enum": [
+              "profile"
+            ]
           },
           "parallel_safe": {
             "description": "Calls to this tool may run concurrently with other opted-in calls of the same model reply (up to KUBECLAW_TURN_TOOL_CONCURRENCY per turn). Ignored for a tool that is background or approval-gated. Default false.",

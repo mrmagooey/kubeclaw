@@ -64,6 +64,12 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "8 MiB",
             "`tool output too large`",
             "scheduled",
+            "### Tools that declare `network: \"profile\"`",
+            "has network: profile but no egress profile binds it; the operator must bind it before the tool can run",
+            "network is profile but no egress profile binds tool '<name>'; calls will be refused until one does",
+            "declares network: profile but no egress profile binds it; its calls are refused until one does",
+            "or refused when the tool declares `network: \"profile\"`",
+            "`0135_tool_network.sql`",
         ],
     );
     assert_mentions("INSTALL.md (env table)", &doc, &["| `KUBECLAW_EGRESS_PROFILES_PATH` | unset |"]);
@@ -103,7 +109,19 @@ fn the_tool_author_guide_has_the_raw_network_section_with_the_nmap_walkthrough()
             "no partial result",
             "`requires_approval`",
             "tell the operator which profile settings the tool needs",
+            "`\"network\": \"profile\"`",
+            "has network: profile but no egress profile binds it",
         ],
+    );
+    assert_mentions(
+        "tool-author-guide.md (section 2)",
+        section("tool-author-guide.md", &doc, "## 2. The manifest"),
+        &["| `network` | `\"profile\"` | no | absent |"],
+    );
+    assert_mentions(
+        "tool-author-guide.md (section 12)",
+        section("tool-author-guide.md", &doc, "## 12. Failures: what the model sees and what the user is told"),
+        &["has network: profile but no egress profile binds it; ...`"],
     );
 }
 
@@ -180,5 +198,31 @@ fn changelog_and_project_state_record_the_feature_and_its_risks() {
             "tag bindings",
             "unsupported",
         ],
+    );
+}
+
+#[test]
+fn the_declared_profile_requirement_is_in_the_spec_the_admin_api_and_the_changelog() {
+    let spec = read_norm("docs/specs/2026-10-26-v2-egress-profiles.md");
+    assert_mentions(
+        "egress profiles spec",
+        &spec,
+        &[
+            "## Amendment (2027-01-01, declared profile requirement)",
+            "It declares a requirement only",
+            "a manifest may declare that the tool needs a binding; that still cannot request or move one",
+        ],
+    );
+    let api = read_norm("docs/ADMIN-API.md");
+    assert_mentions(
+        "ADMIN-API.md (PUT tool)",
+        &api,
+        &["The optional `network` (only `\"profile\"`; any other value is refused with `400`)"],
+    );
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions(
+        "CHANGELOG.md",
+        &changelog,
+        &["- Tool manifests: optional `network: \"profile\"` declares that the tool needs an operator egress profile"],
     );
 }
