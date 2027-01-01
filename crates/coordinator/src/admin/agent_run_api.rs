@@ -380,7 +380,10 @@ pub(crate) async fn run_view(
         job_name: _,
     } = run_result(state, run).await?;
     v.insert("pending_approval_id".into(), json!(pending));
-    v.insert("last_approval".into(), super::run_view::last_approval_json(last_approval.as_ref()));
+    v.insert(
+        "last_approval".into(),
+        super::run_view::last_approval_json(last_approval.as_ref()),
+    );
     v.insert("result".into(), json!(text));
     v.insert("result_source".into(), json!(source));
     Ok(Value::Object(v))

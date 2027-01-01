@@ -515,7 +515,11 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
         )
     );
     assert_eq!(
-        (r.body["result"].clone(), r.body["is_error"].clone(), r.body["job_name"].clone()),
+        (
+            r.body["result"].clone(),
+            r.body["is_error"].clone(),
+            r.body["job_name"].clone()
+        ),
         (Value::Null, Value::Null, Value::Null)
     );
 
@@ -710,8 +714,14 @@ async fn a_gated_tool_parks_the_call_when_approvals_were_asked_and_a_cancel_ends
     .await
     .expect("the call never parked");
     assert!(parked["pending_approval_id"].is_string(), "{parked}");
-    assert!(parked["last_approval"].is_null(), "nothing decided yet: {parked}");
-    assert!(parked["job_name"].is_null(), "no Job before the decision: {parked}");
+    assert!(
+        parked["last_approval"].is_null(),
+        "nothing decided yet: {parked}"
+    );
+    assert!(
+        parked["job_name"].is_null(),
+        "no Job before the decision: {parked}"
+    );
     assert_eq!(
         (
             parked["result"].clone(),
@@ -770,7 +780,10 @@ async fn a_gated_tool_parks_the_call_when_approvals_were_asked_and_a_cancel_ends
     assert_eq!(ended["is_error"], json!(true), "{ended}");
     // The cancel ended the parked request: it is the call's last approval.
     assert_eq!(
-        (ended["last_approval"]["id"].as_str(), ended["last_approval"]["outcome"].as_str()),
+        (
+            ended["last_approval"]["id"].as_str(),
+            ended["last_approval"]["outcome"].as_str()
+        ),
         (Some(approval), Some("cancelled")),
         "{ended}"
     );

@@ -11,8 +11,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use kubeclaw_capability_sdk::{
-    AgentRuns, GatewayError, LastApproval, ListRuns, ListTasks, Notice, NoticeStatus, Notices, StartRun,
-    TaskDelegation, Tasks, MAX_GATEWAY_BODY_BYTES,
+    AgentRuns, GatewayError, LastApproval, ListRuns, ListTasks, Notice, NoticeStatus, Notices,
+    StartRun, TaskDelegation, Tasks, MAX_GATEWAY_BODY_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -633,7 +633,8 @@ async fn run_view_last_approval_present_absent_and_null() {
     let runs = AgentRuns::new(http(), &url);
     fake.push(minted("d-1", 900));
     let mut decided = run_json("r-1", "completed", true);
-    decided["last_approval"] = json!({"id": "a-1", "outcome": "refused", "decided_at": "2027-01-01T00:00:00Z"});
+    decided["last_approval"] =
+        json!({"id": "a-1", "outcome": "refused", "decided_at": "2027-01-01T00:00:00Z"});
     fake.push(reply(200, decided));
     fake.push(reply(200, run_json("r-1", "running", false)));
     let mut null = run_json("r-1", "running", false);
@@ -643,9 +644,17 @@ async fn run_view_last_approval_present_absent_and_null() {
     let got = runs.get(&d, "r-1", None).await.unwrap();
     assert_eq!(
         got.last_approval,
-        Some(LastApproval { id: "a-1".into(), outcome: "refused".into(), decided_at: "2027-01-01T00:00:00Z".into() })
+        Some(LastApproval {
+            id: "a-1".into(),
+            outcome: "refused".into(),
+            decided_at: "2027-01-01T00:00:00Z".into()
+        })
     );
-    assert_eq!(runs.get(&d, "r-1", None).await.unwrap().last_approval, None, "absent: an older coordinator");
+    assert_eq!(
+        runs.get(&d, "r-1", None).await.unwrap().last_approval,
+        None,
+        "absent: an older coordinator"
+    );
     let null = runs.get(&d, "r-1", None).await.unwrap();
     assert_eq!(null.last_approval, None);
     assert!(!null.extra.contains_key("last_approval"));

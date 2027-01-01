@@ -7,7 +7,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{done, grant_both, insert_channel, insert_tool, insert_user, rich_deps, tool_call, turn_ctx, RecordingSink};
+use common::{
+    done, grant_both, insert_channel, insert_tool, insert_user, rich_deps, tool_call, turn_ctx,
+    RecordingSink,
+};
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::FakeLlm;
 use kubeclaw_coordinator::{run_turn, FakeCapability, FakeJobRunner};
@@ -87,21 +90,34 @@ async fn a_turn_counts_once_and_its_llm_request_is_counted() {
     // A turn that calls a registry tool: one `kubeclaw_tool_call_seconds` observation for it (source registry, no capability).
     insert_tool(&pool, "reg").await;
     grant_both(&pool, &alice, CHAN, "tool:reg").await;
-    let tool_ok = "kubeclaw_tool_call_seconds_count{source=\"registry\",capability=\"\",outcome=\"ok\"}";
+    let tool_ok =
+        "kubeclaw_tool_call_seconds_count{source=\"registry\",capability=\"\",outcome=\"ok\"}";
     let t0 = sample(tool_ok);
-    let llm = Arc::new(FakeLlm::scripted(vec![tool_call("t1", "reg", json!({})), done()]));
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("t1", "reg", json!({})),
+        done(),
+    ]));
     let mut d = rich_deps(
         pool.clone(),
         llm,
         Arc::new(FakeCapability::new(vec![], Default::default())),
         Arc::new(RecordingSink::default()),
     );
-    let ok = JobResult::Ok(json!({"content": [{"type": "text", "text": "job-ok"}], "isError": false}));
-    d.jobs = Arc::new(FakeJobRunner::new([("reg".to_string(), ok)].into_iter().collect()));
+    let ok =
+        JobResult::Ok(json!({"content": [{"type": "text", "text": "job-ok"}], "isError": false}));
+    d.jobs = Arc::new(FakeJobRunner::new(
+        [("reg".to_string(), ok)].into_iter().collect(),
+    ));
     let ctx = turn_ctx(&pool, alice, CHAN, "c3").await;
-    tokio::time::timeout(Duration::from_secs(30), run_turn(&d, ctx, Some("call".into()), Vec::new()))
-        .await
-        .expect("the turn hung")
-        .expect("turn ends");
-    assert!(sample(tool_ok) - t0 >= 1.0, "the tool call was not observed");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_turn(&d, ctx, Some("call".into()), Vec::new()),
+    )
+    .await
+    .expect("the turn hung")
+    .expect("turn ends");
+    assert!(
+        sample(tool_ok) - t0 >= 1.0,
+        "the tool call was not observed"
+    );
 }

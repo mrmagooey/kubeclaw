@@ -2677,7 +2677,13 @@ const AGENT_COUNTERS: &[&str] = &[
     "approval_count",
     "is_error",
 ];
-const AGENT_FULL_EXTRA: &[&str] = &["task", "pending_approval_id", "last_approval", "result", "result_source"];
+const AGENT_FULL_EXTRA: &[&str] = &[
+    "task",
+    "pending_approval_id",
+    "last_approval",
+    "result",
+    "result_source",
+];
 const TOOL_LIST_EXTRA: &[&str] = &["tool"];
 const TOOL_FULL_EXTRA: &[&str] = &[
     "arguments",

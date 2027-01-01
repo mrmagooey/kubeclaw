@@ -235,7 +235,11 @@ pub enum JobLiveness {
 /// The newest tool Job registered for agent run `run` of `principal` (the principal bounds the read through its index): `(job_id,
 /// tool, turn_id)`, from which the Job's name is derived. `None` before the first registration, for a run that never reached a Job,
 /// and once retention or an erase removed the row.
-pub async fn job_of_run(pool: &PgPool, run: Uuid, principal: Uuid) -> anyhow::Result<Option<(Uuid, String, String)>> {
+pub async fn job_of_run(
+    pool: &PgPool,
+    run: Uuid,
+    principal: Uuid,
+) -> anyhow::Result<Option<(Uuid, String, String)>> {
     Ok(sqlx::query_as(
         "SELECT job_id, tool, turn_id FROM egress_workload \
           WHERE principal = $2 AND agent_run_id = $1 AND tool IS NOT NULL AND turn_id IS NOT NULL \

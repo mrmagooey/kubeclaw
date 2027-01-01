@@ -2264,7 +2264,10 @@ async fn a_conversation_warm_sandbox_with_volumes_is_refused_and_creates_nothing
         // fail-closed result only. The dispatch guard behind it (defence in depth) cannot be reached through an entry that cannot exist.
         assert_eq!(
             seen(&w, id),
-            format!("kubeclaw/sandbox_exec is not offered on this turn: {}", kubeclaw_coordinator::turn::sandbox::SANDBOX_NOT_IN_RUN),
+            format!(
+                "kubeclaw/sandbox_exec is not offered on this turn: {}",
+                kubeclaw_coordinator::turn::sandbox::SANDBOX_NOT_IN_RUN
+            ),
             "{id}"
         );
     }

@@ -75,7 +75,10 @@ pub(crate) fn view_json(child: &ChildRun, last: Option<&LastApproval>) -> Map<St
         "pending_approval_id".to_string(),
         json!(child.pending_approval_id),
     );
-    m.insert("last_approval".to_string(), run_view::last_approval_json(last));
+    m.insert(
+        "last_approval".to_string(),
+        run_view::last_approval_json(last),
+    );
     m.insert("progress".to_string(), progress_json(child));
     m.insert(
         "target_scope".to_string(),
@@ -470,8 +473,15 @@ pub(crate) async fn run_view(
 }
 
 /// The `last_approval` of each of `children` that may park (one query for a whole list page; a run that cannot park has none).
-async fn last_approvals(state: &GatewayState, children: &[ChildRun]) -> Result<std::collections::HashMap<Uuid, LastApproval>, Reason> {
-    let ids: Vec<Uuid> = children.iter().filter(|c| c.run.row.approval_reachable).map(|c| c.run.row.id).collect();
+async fn last_approvals(
+    state: &GatewayState,
+    children: &[ChildRun],
+) -> Result<std::collections::HashMap<Uuid, LastApproval>, Reason> {
+    let ids: Vec<Uuid> = children
+        .iter()
+        .filter(|c| c.run.row.approval_reachable)
+        .map(|c| c.run.row.id)
+        .collect();
     kubeclaw_store::approval_request::last_decided_for_runs(&state.pool, &ids)
         .await
         .map_err(internal("gateway background run approval read failed"))

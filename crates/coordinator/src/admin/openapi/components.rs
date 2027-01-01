@@ -697,7 +697,10 @@ pub fn security_schemes() -> Value {
 fn last_approval() -> Value {
     nullable(obj(vec![
         ("id", uuid()),
-        ("outcome", enum_of(&["approved", "denied", "expired", "cancelled", "refused"])),
+        (
+            "outcome",
+            enum_of(&["approved", "denied", "expired", "cancelled", "refused"]),
+        ),
         ("decided_at", ts()),
     ]))
 }
