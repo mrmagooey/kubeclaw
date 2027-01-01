@@ -663,6 +663,7 @@ async fn start(
         work: warm_volumes::work_source(&mounts),
         mounts,
         scope: scope.clone(),
+        // Belt-and-braces: warm::profile_gate already keeps a changed gate from claiming or starting a profile pod.
         egress_admitted: egress.cloned(),
     };
     let fail = |text: &'static str| start_failed(deps, entry, &row, text);
