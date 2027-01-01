@@ -95,7 +95,7 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 628 (the export client trusts the operating system's certificate store) is the last (docs_governance.rs pins it exactly; this file only requires that 612 is still there).
+    // The highest accepted risk moves with every new risk: risk 631 (every image listed in an egress profile binding gets the profile) is the last (docs_governance.rs pins it exactly; this file only requires that 612 is still there).
     assert!(
         highest_risk(&raw) >= 612,
         "no accepted risk is removed: docs_governance.rs pins the exact highest number"

@@ -619,7 +619,7 @@ Per the project's stance, mail goes through an HTTP mail API on a catalog `Host`
 
 ## 11. Tools that need raw network access
 
-A tool that needs UDP, ICMP, raw sockets or normal DNS (an nmap scan, an SNMP walk) cannot ask for it. Your manifest has no egress field and the registry will not take one. The infra operator binds your exact `{name, image}` to an egress profile (INSTALL.md, "Operating egress profiles"); a bound Job gets the label the operator's NetworkPolicy selects, and whatever the profile adds (cluster DNS, ICMP echo, `NET_RAW`, a forced approval). If you re-register the tool under a different image, the binding stops applying and calls fail with an image-mismatch error until the operator updates the profile, so ask for the digest to be bound.
+A tool that needs UDP, ICMP, raw sockets or normal DNS (an nmap scan, an SNMP walk) cannot ask for it. Your manifest has no egress field and the registry will not take one. The infra operator binds your exact `{name, image}` to an egress profile (INSTALL.md, "Operating egress profiles"); a bound Job gets the label the operator's NetworkPolicy selects, and whatever the profile adds (cluster DNS, ICMP echo, `NET_RAW`, a forced approval). If you re-register the tool under a different image, the binding stops applying and calls fail with an image-mismatch error until the operator updates the profile, so ask for the digest to be bound. During a rollout the operator can list your old and new digest together, so calls keep working while you re-register.
 
 Walkthrough, a port scan as a background tool:
 

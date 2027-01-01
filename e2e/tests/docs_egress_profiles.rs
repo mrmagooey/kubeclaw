@@ -41,7 +41,14 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "`baseline` only permits adding",
             "needs the namespace at Pod Security Admission `privileged`",
             "sets no PSA labels",
-            "edit the ConfigMap and restart the coordinator",
+            "keeps the last valid version",
+            "**a `subPath` mount never updates**",
+            "`images`",
+            "`kubeclaw_egress_profile_file_rejected`",
+            "`kubeclaw_egress_profile_reloads_total{result=\"rejected\"}`",
+            "Add the new digest next to the old one in the binding's `images`",
+            "changed while this call was being started",
+            "edit or delete your NetworkPolicy",
             "fail until",
             "in-flight Jobs run to their deadline",
             "not digest-pinned",
@@ -60,6 +67,20 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
         ],
     );
     assert_mentions("INSTALL.md (env table)", &doc, &["| `KUBECLAW_EGRESS_PROFILES_PATH` | unset |"]);
+}
+
+#[test]
+fn project_state_carries_the_egress_profile_reload_risks() {
+    let doc = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "PROJECT-STATE.md (risks 629 to 631)",
+        &doc,
+        &[
+            "629. **A narrowed or removed egress profile binding does not stop pods already running (egress profile reload).**",
+            "630. **Replicas apply a changed profiles file at different moments (egress profile reload).**",
+            "631. **Every image listed in a binding gets the profile (egress profile reload).**",
+        ],
+    );
 }
 
 #[test]
