@@ -3250,7 +3250,7 @@ Each row is a path a call can take, each column a defence. `yes`: the defence ru
 | Inner calls of a capability-started background run | yes | yes | yes | lever | yes |
 | An in-line background tool inside a run | yes | yes | yes | lever | yes |
 | Sandbox exec (`kubeclaw/sandbox_exec`) | yes | yes | yes | lever | yes |
-| `POST /v1/tool-calls` | yes | yes | yes | lever | n/a |
+| `POST /v1/tool-calls` | yes | yes | yes | lever | lever |
 | A nested `/mcp` call, user mode | yes | yes | lever | yes | n/a |
 | A nested `/mcp` call, task mode | yes | yes | lever | no | n/a |
 | A nested `/mcp` call, service mode | yes | yes | lever | no | n/a |
@@ -3262,6 +3262,7 @@ What the cells that are not obvious mean:
 - **Approvals, rows 1 to 4.** The user who started the turn is asked. A run whose parent had no user (a scheduled turn) is not offered a gated tool and refuses a guard `ask` (`no_user`); a model-started background run parks and the user decides ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)). The call never runs unapproved.
 - **Approvals, rows 5 to 8, `lever`.** In a run your capability started, a gated tool is not offered and a guard `ask` is refused unless the operator set `approvals: true` on your `uses.agents` entry; then the run parks and the user decides ([5q, "Approvals inside background runs"](#approvals-inside-background-runs)). An in-line tool takes the rule of the run it sits in. `POST /v1/tool-calls` asks only when the start sets `approvals: true`; the call then waits as `waiting`.
 - **Target scope, rows 5 to 7.** `yes` when the task holds a scope ([5q, "The target scope"](#5q-starting-subagent-runs-post-v1agent-runs)): the scope belongs to a capability's background start and to the tasks its runs create, so a run the model started has none (`n/a`). For a sandbox, a scoped run is refused a sandbox shared with other work and an operator egress profile pod unless the operator turned on per-task network policies.
+- **Target scope, row 8, `lever`.** A direct tool call is unscoped unless its start binds it to a running capability task with `bound_task` (see "Integrations that call tools for their users" below); it then carries a copy of that task's scope.
 - **Sandbox exec, row 7.** The approvals cell is `lever` because of the rule above: a model-started run asks the user, and a run your capability started has the tool only when the operator set `approvals: true`. The sandbox's own approval mode decides the prompt. A run your capability started is offered the tool only when its `uses.agents` entry has `approvals: true`, the profile names `kubeclaw/sandbox_exec` and the user holds `invoke sandbox:<name>` ([porting an agent framework](#execution-for-your-engines-tools)).
 - **Nested rows, `on_tool_call`.** The guards run after authorization and the quota and before the callee is dialled ([5n-4](#5n-4-mandatory-scope-hook_configscope), "`/mcp`"). A capability's own guard never judges its own calls, and in service mode the guards run unless the operator set `KUBECLAW_GATEWAY_SERVICE_GUARDS=off`.
 - **Nested rows, `on_tool_result` `yes`.** Every `on_tool_result` guard in scope judges the result of a nested `/mcp` call after the callee answers and before you receive it, in all three modes, an `isError: true` answer included. The guards are the ones that judge the call (`all`, and `granted` for a principal that holds the grant; in service mode `granted` when `svc:<caller>` holds it, and none with `KUBECLAW_GATEWAY_SERVICE_GUARDS=off`), the caller's own guard excepted, and the input carries `turn_kind: "gateway"` (5n-1). The verdicts are the native ones: a pass returns the result as it was; a replace returns `{content: [<replacement text>], isError: <original>}` with no `structuredContent` and no non-text block; a deny returns the `isError` result `tool result withheld by <guard>` and a closed failure `tool result withheld: guard <guard> unavailable`, and the callee's original is not returned in those cases. A result the gateway made itself (a refusal, `capability call failed`, a timeout) is not shown to a guard. A guard's notice is dropped and counted, because a nested result has no user turn to carry it.
@@ -3272,6 +3273,16 @@ What the cells that are not obvious mean:
 - **Row 12.** The `on_tool_result` guard sees the task's result text before the follow-up turn; the core text of a timed-out task skips it. The output rules were applied when the result was stored and apply again to the output preview and a guard's replacement text. The follow-up turn's own tool calls are row 1. A scope does not cover a model turn on your capability's task.
 - **Row 13.** Your pod's own traffic is outside every defence of the matrix; confine it with your own network policy and the egress catalog and profile.
 - **No keyring.** A coordinator built without a keyring runs no guard hook at all (the `on_tool_call` and `on_tool_result` columns are `no` for every row), lists no capability tool and sends no cancel notice. The shipped coordinator cannot start without `KUBECLAW_KEYRING_PATH`, so a deployment always has one.
+
+### Integrations that call tools for their users
+
+An integration that runs its own agent loop and calls KubeClaw tools for its end users through `POST /v1/tool-calls` (one integration user, one API key) binds each call to the end user's running task with `bound_task: {"capability": "<your name>", "external_id": "<the task's external id>"}` (`docs/specs/2027-01-01-v2-task-bound-tool-calls.md`, `docs/ADMIN-API.md` "Tool calls API").
+
+- The operator grants `invoke task_call:<your name>` to the integration user and in the `kubeclaw-api` ceiling, and flags the user as an integration; without either the start is `403 task_not_permitted`. A task that is not running (or of another capability) is `404 not_found` naming `bound_task`.
+- Set the task's target scope first (with the first background start of the engagement): a bound call copies the scope the task has when the call starts, and a call bound to an unscoped task makes a later scope on that task `409 target_scope_too_late`.
+- The call is charged to the task's user (the API cap and the `agent_run` and `task_create` quotas), ends when the task ends, and is erased with that user. Its record stays the integration user's; the views name the task's user as `subject` by id.
+- The integration user still needs the tool grants (`tool:<name>`, `credential:<id>`) and decides any approval itself: the task's user is never asked and their grants are never used. Your `uses.*` ceilings do not apply to these calls.
+- A tool pod reaches the task's host targets only through the broker with the scoped token; there is no CONNECT path.
 
 ### Known gaps and their levers
 
