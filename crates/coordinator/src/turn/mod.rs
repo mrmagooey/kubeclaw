@@ -3761,6 +3761,8 @@ async fn post_call(
     // The typed `tool` is the empty string unless the name is in this turn's visible list (a model-invented name is model text).
     let typed_tool = if matches!(done.record.source, metrics::ToolSourceLabel::Unknown) { "" } else { call.name };
     env.trail.metrics().record_tool(reported_name.clone(), done.record.source, done.record.outcome, done.duration_ms);
+    let capability = metrics::capability_of(env.visible, call.name);
+    metrics::observe_tool_call(done.record.source, capability, done.record.outcome, done.duration_ms as f64 / 1000.0);
     if let Some(code) = done.failure {
         env.trail.record_failure(typed_tool, code);
     }
@@ -3843,6 +3845,8 @@ async fn tag_egress(env: &CallEnv<'_>, done: &Executed, text: &mut String) -> Op
 fn record_failed_call(env: CallEnv<'_>, name: &str, duration_ms: u64) {
     let (reported_name, tool_source) = metrics::tool_identity(env.visible, name);
     env.trail.metrics().record_tool(reported_name, tool_source, metrics::ToolOutcomeLabel::Error, duration_ms);
+    let capability = metrics::capability_of(env.visible, name);
+    metrics::observe_tool_call(tool_source, capability, metrics::ToolOutcomeLabel::Error, duration_ms as f64 / 1000.0);
 }
 
 /// Takes one finished call through the post phase, or turns its failure into `(index, error)` for `end_batch_on_failure`.
