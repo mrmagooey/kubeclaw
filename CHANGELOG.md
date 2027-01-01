@@ -107,6 +107,8 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Operator change (chart, opt-in): `coordinator.adminClients` adds NetworkPolicy peers to the admin listener's (9002) ingress rule, for admin clients in other namespaces.
 - Operator change (chart): `coordinator.extraVolumes` and `coordinator.extraVolumeMounts` mount operator files (a capability CA bundle, a listener certificate and key) into the coordinator.
 - Operator change (chart, opt-in): `coordinator.egressProfiles` (the egress profiles JSON) renders the ConfigMap `kubeclaw-egress-profiles`, its directory mount at `/etc/kubeclaw/egress-profiles` (never `subPath`) and `KUBECLAW_EGRESS_PROFILES_PATH`.
+- Agent-run API and gateway background starts: optional `max_iterations` on `POST /v1/agent-runs` lowers the run's model-call limit to at most the profile's (1 to 100; above the profile's limit is `400 invalid_max_iterations`). Stored in the run's profile snapshot, so a resumed run keeps it. No migration.
+- SDK (`kubeclaw-capability-sdk`, feature `gateway`): `StartRun::max_iterations` (a struct literal without `..Default::default()` needs the new field).
 
 ### Changed
 
@@ -161,6 +163,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - e2e: `e2e/cluster-refresh.sh` starts host fixture containers that exist on the profile's network but are stopped (after a host reboot, for example) instead of refusing; a missing fixture still needs `e2e/cluster-up.sh`.
 - Operator change (gateway): the coordinator logs the effective model allow-list of `/v1/messages`, `/v1/chat/completions` and `/v1/embeddings` at start; INSTALL explains that the lists are per route.
 - A call to a `kubeclaw/` built-in that the turn did not offer (for example `kubeclaw/sandbox_exec` with the switch off or no user present) is answered `<tool> is not offered on this turn: <reason>` instead of `unknown tool <tool>`; the reason never names a sandbox or profile. The refusal kind and typed failure code (`invalid_call`) are unchanged.
+- Subagent runs: on each of a run's last three model calls that can use tools, the run's system prompt ends with a fixed core line saying how many such calls are left, so the model can save its results with tools before the tool-less report call. Conversation turns and direct tool calls are unchanged.
 
 ### Fixed
 

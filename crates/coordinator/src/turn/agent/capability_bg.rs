@@ -92,6 +92,8 @@ pub struct BackgroundRunRequest {
     pub target_scope: Option<kubeclaw_broker::TargetScope>,
     /// The manifest entry's `scoped: true`: a task with no scope refuses this start.
     pub scope_required: bool,
+    /// The body's `max_iterations`: lowers the profile's model-call limit for this run (stored in its profile snapshot).
+    pub max_iterations: Option<u32>,
 }
 
 /// How a start ended.
@@ -131,6 +133,8 @@ pub enum BackgroundRunOutcome {
     TargetScopeConflict,
     /// 409 `target_scope_too_late`: an unscoped run already started under the task.
     TargetScopeTooLate,
+    /// 400 `invalid_max_iterations`: the body's `max_iterations` is above the profile's effective limit; nothing was spent.
+    MaxIterationsAbove,
     /// 500: an internal failure (logged); nothing is left running.
     Internal,
 }
@@ -564,6 +568,7 @@ async fn admit(
             approvals: req.approvals,
             scope_task: parent.parent_task_id.unwrap_or(parent.id.0),
             scoped,
+            max_iterations: req.max_iterations,
         },
         &arguments,
     )
@@ -580,6 +585,7 @@ async fn admit(
         }),
         CapabilityTaskAdmit::Quota(text) => Err(BackgroundRunOutcome::Quota(text)),
         CapabilityTaskAdmit::Capacity(text) => Err(BackgroundRunOutcome::Capacity(text)),
+        CapabilityTaskAdmit::MaxIterationsAbove => Err(BackgroundRunOutcome::MaxIterationsAbove),
     })
 }
 

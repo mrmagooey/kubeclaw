@@ -292,6 +292,7 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
         "attachments",
         "tool",
         "arguments",
+        "max_iterations",
     ]
     .iter()
     .find(|f| text.starts_with(**f))
@@ -570,6 +571,9 @@ pub(crate) fn refusal_error(refusal: &ApiRefusal) -> AdminError {
             "request_in_progress",
             crate::turn::agent::api::START_IN_PROGRESS_TEXT,
         ),
+        ApiRefusal::MaxIterationsAbove => {
+            AdminError::bad_request(refusal.code(), refusal.text()).with_field("max_iterations")
+        }
         other => {
             let e = AdminError::new(
                 StatusCode::from_u16(other.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -929,6 +933,18 @@ pub(crate) const START_ERRORS: &[&str] = &[
     "invalid_attachments",
 ];
 
+/// The run start's codes: [`START_ERRORS`] and `invalid_max_iterations` (a direct tool call takes no `max_iterations`).
+const RUN_START_ERRORS: [&str; START_ERRORS.len() + 1] = {
+    let mut all = [""; START_ERRORS.len() + 1];
+    let mut i = 0;
+    while i < START_ERRORS.len() {
+        all[i] = START_ERRORS[i];
+        i += 1;
+    }
+    all[START_ERRORS.len()] = "invalid_max_iterations";
+    all
+};
+
 /// The `Idempotency-Key` header of a start.
 pub(crate) fn idempotency_header() -> (&'static str, serde_json::Value, &'static str) {
     ("Idempotency-Key", super::openapi::schema::string(), "1 to 128 visible ASCII characters: a repeat of the same start answers the existing run (200).")
@@ -941,7 +957,14 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     let key = idempotency_header();
     let start = obj_opt(
         vec![("profile", string()), ("task", string())],
-        vec![("deadline_secs", integer()), ("approvals", boolean())],
+        vec![
+            ("deadline_secs", integer()),
+            ("approvals", boolean()),
+            (
+                "max_iterations",
+                int_range(1, i64::from(crate::turn::control::MAX_AGENT_MAX_ITERATIONS)),
+            ),
+        ],
     );
     vec![
         doc(
@@ -954,7 +977,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         .body(start)
         .ok(202, r("AgentRun"))
         .ok(200, r("AgentRun"))
-        .errors(START_ERRORS),
+        .errors(&RUN_START_ERRORS),
         doc(
             "GET",
             "/v1/agent-runs",
@@ -1073,6 +1096,10 @@ mod tests {
         assert_eq!(
             field_of("unexpected argument `colour`").as_deref(),
             Some("colour")
+        );
+        assert_eq!(
+            field_of("max_iterations must be an integer from 1 to 100").as_deref(),
+            Some("max_iterations")
         );
         // `arguments` is a field of the tool-call body; the runs API refuses a non-object body before this text is produced.
         assert_eq!(

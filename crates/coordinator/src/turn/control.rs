@@ -561,6 +561,8 @@ pub const DEFAULT_AGENT_MAX_PER_TASK: u32 = 4;
 pub const DEFAULT_CAPABILITY_TOOL_TIMEOUT_MAX_SECONDS: u64 = 120;
 /// `KUBECLAW_AGENT_MAX_ITERATIONS` default: the ceiling of a run's iteration limit.
 pub const DEFAULT_AGENT_MAX_ITERATIONS: u32 = 25;
+/// The hard maximum of `KUBECLAW_AGENT_MAX_ITERATIONS`, and of a start's `max_iterations`.
+pub const MAX_AGENT_MAX_ITERATIONS: u32 = 100;
 pub const DEFAULT_AGENT_MAX_CHAIN_DEPTH: u32 = 3;
 /// The ceiling of `KUBECLAW_AGENT_MAX_CHAIN_DEPTH`.
 pub const MAX_AGENT_CHAIN_DEPTH: u32 = 10;

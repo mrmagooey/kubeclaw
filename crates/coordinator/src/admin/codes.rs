@@ -371,6 +371,7 @@ pub const CODES: &[CodeSpec] = &[
     c("invalid_deadline_secs", 400, "`deadline_secs` is outside its range"),
     c("invalid_grantor_qualifies", 400, "the `grantor_qualifies` filter is not a boolean"),
     c("invalid_include_cancelled", 400, "`include_cancelled` is not a boolean"),
+    c("invalid_max_iterations", 400, "`max_iterations` is not an integer from 1 to 100 or is above the profile's limit"),
     c("invalid_needs_relink", 400, "the `needs_relink` filter is not a boolean"),
     c("invalid_unowned", 400, "the `unowned` filter is not a boolean"),
     c("invalid_operator", 400, "the `operator` filter is not a boolean"),

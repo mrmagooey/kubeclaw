@@ -39040,6 +39040,11 @@
                   "deadline_secs": {
                     "type": "integer"
                   },
+                  "max_iterations": {
+                    "maximum": 100,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
                   "profile": {
                     "type": "string"
                   },
@@ -39086,7 +39091,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_idempotency_key`, `invalid_json`, `invalid_profile`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_idempotency_key`, `invalid_json`, `invalid_max_iterations`, `invalid_profile`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {

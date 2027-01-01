@@ -693,6 +693,9 @@ pub struct StartRun {
     /// Derive it from the task's external id and the step, for example `format!("{external_id}:{step}")`: a retry with the same
     /// key returns the same run instead of starting another.
     pub idempotency_key: Option<String>,
+    /// Lowers the profile's model-call limit for this run, 1 to 100 (sent only when set). A value above the profile's limit is
+    /// refused with `invalid_max_iterations` ([`GatewayError::Refused`]); it can never raise the limit.
+    pub max_iterations: Option<u32>,
 }
 
 /// The parent task of a run.
@@ -867,6 +870,9 @@ impl AgentRuns {
         }
         if let Some(s) = req.deadline_seconds {
             body["deadline_seconds"] = json!(s);
+        }
+        if let Some(n) = req.max_iterations {
+            body["max_iterations"] = json!(n);
         }
         let mut builder = self.http.post(self.url("")).json(&body);
         if let Some(key) = &req.idempotency_key {

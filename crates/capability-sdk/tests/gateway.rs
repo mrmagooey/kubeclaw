@@ -280,6 +280,7 @@ async fn start_request_shape() {
             attachments: vec!["a1".into()],
             deadline_seconds: Some(120),
             idempotency_key: Some("job-1:3".into()),
+            max_iterations: Some(4),
         },
     )
     .await
@@ -294,7 +295,7 @@ async fn start_request_shape() {
     assert_eq!(
         r.json(),
         json!({"background": true, "profile": "researcher", "task": "look it up",
-               "attachments": ["a1"], "deadline_seconds": 120})
+               "attachments": ["a1"], "deadline_seconds": 120, "max_iterations": 4})
     );
 
     fake.push(reply(202, run_json("r-2", "pending", false)));
