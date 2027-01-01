@@ -102,6 +102,8 @@ def _model(m):
         + "{{- with .Values.coordinator.extraEnv }}\n{{- range . }}\n"
         + '{{- if has .name (list "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_POD_IP") }}\n'
         + '{{- fail (printf "coordinator.extraEnv: %s is already set by the chart: use coordinator.ha" .name) }}\n{{- end }}\n'
+        + '{{- if and $.Values.coordinator.egressProfiles (eq .name "KUBECLAW_EGRESS_PROFILES_PATH") }}\n'
+        + '{{- fail "coordinator.extraEnv: KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator.egressProfiles" }}\n{{- end }}\n'
         + '{{- if has .name (list @@RESERVED_ENV@@) }}\n'
         + '{{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}\n{{- end }}\n'
         + f"{ind}- name: {{{{ .name | quote }}}}\n{ind}  value: {{{{ .value | quote }}}}\n"
@@ -515,7 +517,9 @@ def reserve_env_names(doc):
     """Fills the extraEnv guard's marker with every env name the generated coordinator Deployment sets (derived, never listed by hand)."""
     if "@@RESERVED_ENV@@" not in doc:
         return doc
-    names = sorted(set(re.findall(r"^[ ]+- name: ([A-Z][A-Z0-9_]*)$", doc, re.M)))
+    # KUBECLAW_EGRESS_PROFILES_PATH is set by the chart only with coordinator.egressProfiles: its own guard refuses it then, and
+    # without that value an operator may still set it in extraEnv (mounting the file through extraVolumes).
+    names = sorted(set(re.findall(r"^[ ]+- name: ([A-Z][A-Z0-9_]*)$", doc, re.M)) - {"KUBECLAW_EGRESS_PROFILES_PATH"})
     return doc.replace("@@RESERVED_ENV@@", " ".join(f'"{n}"' for n in names))
 
 

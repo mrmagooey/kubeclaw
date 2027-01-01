@@ -19,6 +19,9 @@ spec:
 {{- if has .name (list "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_POD_IP") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart: use coordinator.ha" .name) }}
 {{- end }}
+{{- if and $.Values.coordinator.egressProfiles (eq .name "KUBECLAW_EGRESS_PROFILES_PATH") }}
+{{- fail "coordinator.extraEnv: KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator.egressProfiles" }}
+{{- end }}
 {{- if has .name (list "KUBECLAW_CATALOG_PATH" "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}
 {{- end }}

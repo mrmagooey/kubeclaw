@@ -107,7 +107,9 @@ allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
     r"|with \.Values\.coordinator\.(?:extraEnv|adminClients|extraVolumes|extraVolumeMounts)|range \.|\.(?:name|value) \| quote"
-    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
+    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)"
+    r"|if and \$\.Values\.coordinator\.egressProfiles \(eq \.name \"KUBECLAW_EGRESS_PROFILES_PATH\"\)"
+    r"|fail \"coordinator\.extraEnv: KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator\.egressProfiles\"|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
     r"|\. \| quote"
     r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.(?:envoy\.)?resources \| nindent 10"
     r"|\.Values\.broker\.envoy\.image\.(?:repository|tag)"
@@ -251,7 +253,8 @@ else
   fails exports-region 'coordinator.exports.s3.region is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.bucket=b --set coordinator.exports.egress.cidr=10.0.0.1/32
   fails exports-bucket 'coordinator.exports.s3.bucket is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.egress.cidr=10.0.0.1/32
   fails exports-cidr 'coordinator.exports.egress.cidr or coordinator.exports.egress.to is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.s3.bucket=b
-  fails extraenv-egress-profiles 'KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_EGRESS_PROFILES_PATH --set coordinator.extraEnv[0].value=x
+  fails extraenv-egress-profiles 'KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator.egressProfiles' --set-file coordinator.egressProfiles="$T/profiles.json" --set coordinator.extraEnv[0].name=KUBECLAW_EGRESS_PROFILES_PATH --set coordinator.extraEnv[0].value=x
+  render egressenv --set coordinator.extraEnv[0].name=KUBECLAW_EGRESS_PROFILES_PATH --set coordinator.extraEnv[0].value=/mnt/p.json; check "helm template (KUBECLAW_EGRESS_PROFILES_PATH in extraEnv without egressProfiles)" $?
   fails extraenv-exports 'KUBECLAW_EXPORT_S3_BUCKET is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_EXPORT_S3_BUCKET --set coordinator.extraEnv[0].value=x
   fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
   fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
@@ -662,6 +665,11 @@ check("extraVolumes: only the coordinator Deployment differs from the default (t
       set(xv) == set(d) and {k for k in d if xv[k] != d[k]} == {"Deployment/kubeclaw/coordinator"})
 
 # coordinator.egressProfiles
+ee = load("egressenv")
+eec = [c for c in ee["Deployment/kubeclaw/coordinator"]["spec"]["template"]["spec"]["containers"] if c["name"] == "coordinator"][0]
+check("without egressProfiles, KUBECLAW_EGRESS_PROFILES_PATH may come from extraEnv (once, no chart ConfigMap)",
+      [e for e in eec["env"] if e["name"] == "KUBECLAW_EGRESS_PROFILES_PATH"] == [{"name": "KUBECLAW_EGRESS_PROFILES_PATH", "value": "/mnt/p.json"}]
+      and "ConfigMap/kubeclaw/kubeclaw-egress-profiles" not in ee, str(eec["env"]))
 ep, epv = load("egressprof"), load("egressvols")
 epcm = ep.get("ConfigMap/kubeclaw/kubeclaw-egress-profiles")
 check("egressProfiles: the ConfigMap kubeclaw-egress-profiles holds profiles.json, equal to the input as JSON",

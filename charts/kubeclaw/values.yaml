@@ -60,8 +60,8 @@ coordinator:
   # --set-file coordinator.egressProfiles=profiles.json. Non-empty renders the ConfigMap kubeclaw-egress-profiles, mounts it as a
   # directory at /etc/kubeclaw/egress-profiles (never subPath: a changed file reaches the pod only through a directory mount) and sets
   # the variable. The chart does not validate the JSON (the coordinator refuses a bad file at startup). The file is read at start:
-  # after a change run `kubectl rollout restart deployment/coordinator`. Each profile's NetworkPolicy is yours to write and apply. Do
-  # not set KUBECLAW_EGRESS_PROFILES_PATH in extraEnv and do not name an extra volume egress-profiles.
+  # after a change run `kubectl rollout restart deployment/coordinator`. Each profile's NetworkPolicy is yours to write and apply. With
+  # this set, KUBECLAW_EGRESS_PROFILES_PATH in extraEnv fails the render; do not name an extra volume egress-profiles.
   egressProfiles: ""
   # Active/active coordinators (KUBECLAW_COORDINATOR_MODE=active). Off renders the single-replica, Recreate Deployment unchanged.
   # On renders `replicas` coordinators with a RollingUpdate strategy (maxSurge 1, maxUnavailable 0), the drain window, the pod IP
