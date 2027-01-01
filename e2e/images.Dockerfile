@@ -38,6 +38,9 @@ COPY crates ./crates
 COPY reference ./reference
 COPY conformance ./conformance
 ARG KUBECLAW_E2E_CARGO_PROFILE=release
+# Optional cap on parallel compiler jobs (cargo reads CARGO_BUILD_JOBS). Unset: one per CPU. A release build of the coordinator
+# with one job per CPU can exhaust memory on a host with many CPUs and little RAM; .github/workflows/images.yml sets it.
+ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kubeclaw-e2e-cargo-git,sharing=locked,target=/usr/local/cargo/git \
     --mount=type=cache,id=kubeclaw-e2e-target-musl,sharing=locked,target=/build/target \
@@ -67,6 +70,9 @@ COPY crates ./crates
 COPY reference ./reference
 COPY conformance ./conformance
 ARG KUBECLAW_E2E_CARGO_PROFILE=release
+# Optional cap on parallel compiler jobs (cargo reads CARGO_BUILD_JOBS). Unset: one per CPU. A release build of the coordinator
+# with one job per CPU can exhaust memory on a host with many CPUs and little RAM; .github/workflows/images.yml sets it.
+ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry-glibc,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kubeclaw-e2e-cargo-git-glibc,sharing=locked,target=/usr/local/cargo/git \
     --mount=type=cache,id=kubeclaw-e2e-target-glibc,sharing=locked,target=/build/target \

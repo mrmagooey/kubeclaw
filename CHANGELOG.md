@@ -100,6 +100,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Capability manifests: `uses.exports` (boolean) opts a capability into receiving file retrieval tokens.
 - Broker: a reply relayed through the broker (both egress planes) keeps the upstream `Content-Length` when the upstream sent exactly one valid value and no `Transfer-Encoding`, instead of always being chunked; a body that ends short of it surfaces as a cut connection at the client. 1xx and 204 replies never carry one. Streaming and SSE replies, which declare no length, are unchanged.
 - Admin API: the user routes `GET /v1/exports`, `GET /v1/exports/<id>` and `GET /v1/exports/<id>/content`, and the operator routes `GET /admin/exports`, `GET /admin/exports/<id>`, `GET /admin/exports/<id>/content` and `DELETE /admin/exports/<id>` under the new resource `admin:exports`.
+- CI: `.github/workflows/images.yml` builds the core images (`kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator`, the targets `scripts/release.sh` builds) and smoke-checks them on every pull request and push. A push to main publishes `ghcr.io/<owner>/kubeclaw-<name>:main` and `:sha-<12 hex>`; a tag `vX.Y.Z` publishes `:X.Y.Z` when it matches the chart's `appVersion` and that tag is not already in the registry. The steps are `scripts/ci-images.sh` (self-test `scripts/tests/ci_images_test.sh`, run by `scripts/ci.sh docs`). `e2e/images.Dockerfile` takes an optional build argument `CARGO_BUILD_JOBS` that caps the parallel compiler jobs (the workflow passes 4).
 
 ### Changed
 

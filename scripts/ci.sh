@@ -16,7 +16,7 @@
 #                                             elapsed time is printed; after CI_IT_MAX_TIMEOUTS, default 2, timeouts the shard
 #                                             stops, annotates which binaries did not run, and fails)
 #   scripts/ci.sh docs                        the doc tests: coordinator docs_*, the e2e cluster-free set (needs kubectl on
-#                                             PATH for `kubectl kustomize`; no cluster, no Docker), release_test.sh, ci_test.sh,
+#                                             PATH for `kubectl kustomize`; no cluster, no Docker), release_test.sh, ci_test.sh, ci_images_test.sh,
 #                                             quickstart_test.sh and chart_test.sh (needs helm and PyYAML: scripts/install-helm.sh)
 #   scripts/ci.sh backup-scripts              scripts/tests/postgres_backup_test.sh with REQUIRE_DOCKER=1 (needs Docker)
 #   scripts/ci.sh packaging                   scripts/check-packaging.sh: `cargo package` of every publishable crate (needs network and jq)
@@ -448,6 +448,7 @@ job_docs() {
 
   run scripts/tests/release_test.sh
   run scripts/tests/ci_test.sh
+  run scripts/tests/ci_images_test.sh
   run scripts/tests/quickstart_test.sh
   run env KUBECLAW_REQUIRE_HELM=1 scripts/tests/chart_test.sh
 }
