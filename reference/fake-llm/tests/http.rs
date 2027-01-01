@@ -424,4 +424,16 @@ async fn a_malformed_system_is_a_400() {
     });
     let resp = app().oneshot(post_messages(body)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("invalid_request_error")), "{v}");
+
+    // A block of another type is refused the same way.
+    let body = serde_json::json!({
+        "stream": false,
+        "system": [{"type": "image", "text": "x"}],
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = app().oneshot(post_messages(body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

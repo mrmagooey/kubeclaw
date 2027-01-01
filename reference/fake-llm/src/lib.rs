@@ -217,8 +217,9 @@ pub struct MessagesRequest {
 }
 
 /// A Messages request's `system` as one string: a string as is, an array of text blocks joined with `"\n"` (as the Chat
-/// Completions shape joins several system messages); block members other than `text` (`cache_control`, ...) are ignored. An
-/// empty array, `null` or an absent member is no system. Any other shape is refused, as the real API does.
+/// Completions shape joins several system messages); a block must be `{"type": "text", "text": <string>}`, its other members
+/// (`cache_control`, ...) are ignored. An empty array, `null` or an absent member is no system. Any other shape, a block of another
+/// type included, is refused, as the real API does.
 pub fn system_text(system: Option<&Value>) -> Result<Option<String>, String> {
     match system {
         None | Some(Value::Null) => Ok(None),
@@ -226,9 +227,12 @@ pub fn system_text(system: Option<&Value>) -> Result<Option<String>, String> {
         Some(Value::Array(blocks)) => {
             let texts = blocks
                 .iter()
-                .map(|b| b.get("text").and_then(Value::as_str))
+                .map(|b| match b.get("type").and_then(Value::as_str) {
+                    Some("text") => b.get("text").and_then(Value::as_str),
+                    _ => None,
+                })
                 .collect::<Option<Vec<&str>>>()
-                .ok_or("system: every block needs a string `text`")?;
+                .ok_or("system: every block must be a text block with a string `text`")?;
             Ok((!texts.is_empty()).then(|| texts.join("\n")))
         }
         Some(_) => Err("system: expected a string or an array of text blocks".to_string()),
@@ -1501,7 +1505,10 @@ async fn messages(
 ) -> Response {
     let system = match system_text(req.system.as_ref()) {
         Ok(s) => s,
-        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(msg) => {
+            let body = json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } });
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
     };
     // TEST-ONLY call recorder (see `AppState::calls`).
     state.calls.lock().unwrap().push(json!({
@@ -3190,7 +3197,14 @@ mod tests {
 
     #[test]
     fn system_text_refuses_other_shapes() {
-        for bad in [json!(5), json!({"text": "x"}), json!([{"type": "text"}]), json!(["a"])] {
+        for bad in [
+            json!(5),
+            json!({"text": "x"}),
+            json!([{"type": "text"}]),
+            json!(["a"]),
+            json!([{"text": "untyped"}]),
+            json!([{"type": "image", "text": "x"}]),
+        ] {
             assert!(system_text(Some(&bad)).is_err(), "{bad} must be refused");
         }
     }
