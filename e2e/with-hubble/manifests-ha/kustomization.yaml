@@ -1,0 +1,12 @@
+# The e2e overlay e2e/manifests-ha plus the Cilium flow reader (deploy/components/hubble-egress), so the e2e clusters record policy drops as
+# `source: cni` egress events. Selected by e2e/harness-lib.sh harness_layer_dir (KUBECLAW_E2E_HUBBLE, default on; 0 applies the
+# bare overlay). The component is listed LAST and this layer sets no `namespace:` (the component's own objects stay in
+# `kubeclaw-flow-reader`); production stays opt-in.
+resources:
+  - ../../manifests-ha
+components:
+  - ../../../deploy/components/hubble-egress
+images:
+  - name: REGISTRY/kubeclaw-flow-reader
+    newName: kubeclaw-flow-reader
+    newTag: e2e

@@ -116,6 +116,27 @@ pub fn overlay_dir_for(replicas: Option<&str>, data_plane: Option<&str>) -> Resu
     })
 }
 
+/// The directory the harness applies for `overlay` (one of [`overlay_dir_for`]'s results; `harness_layer_dir`, pinned by harness_safety):
+/// its `with-hubble` layer (the overlay plus the Cilium flow reader) unless `hubble` is `0`. An unset or empty knob is on.
+pub fn layer_dir_for(overlay: &str, hubble: Option<&str>) -> Result<String> {
+    match hubble.filter(|v| !v.is_empty()).unwrap_or("1") {
+        "1" => Ok(overlay.replacen("e2e/", "e2e/with-hubble/", 1)),
+        "0" => Ok(overlay.to_string()),
+        other => bail!("HARNESS_BROKEN: KUBECLAW_E2E_HUBBLE={other:?} must be 0 or 1"),
+    }
+}
+
+/// [`layer_dir_for`] with the environment's `KUBECLAW_E2E_HUBBLE`: what to render when re-applying `overlay` to the live cluster, so the
+/// flow reader's coordinator env and ingress rule are not stripped by a three-way apply of the bare overlay.
+pub fn layer_of(overlay: &str) -> Result<String> {
+    layer_dir_for(overlay, std::env::var("KUBECLAW_E2E_HUBBLE").ok().as_deref())
+}
+
+/// True when the flow reader DaemonSet exists (the e2e layer applied it, or `KUBECLAW_E2E_HUBBLE=0` and nothing did).
+pub fn flow_reader_installed() -> bool {
+    kubectl(&["-n", "kubeclaw-flow-reader", "get", "ds", "kubeclaw-flow-reader", "-o", "name"]).is_ok()
+}
+
 /// The probe Job the credential-position style tests run: a workload-labelled pod in the e2e namespace that mounts the minted
 /// token Secret `token_secret` at /var/run/kubeclaw (file `token`) and runs `script` under `sh -c` (curl 8.10.1, cluster DNS).
 pub fn workload_probe_job(name: &str, token_secret: &str, script: &str) -> String {

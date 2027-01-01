@@ -254,6 +254,8 @@ kubectl create secret generic conduit-registration \
 [ "${HARNESS_HOST_FIXTURES}" = 0 ] || harness_wait host-fixtures
 
 harness_apply_overlay
+# The Cilium flow reader is part of the applied layer (KUBECLAW_E2E_HUBBLE, default on); it retries until the coordinator is up.
+harness_flow_reader_up || exit 1
 
 harness_wait conduit-pull
 harness_wait garage-pull

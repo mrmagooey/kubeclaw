@@ -51,7 +51,7 @@ fn overlay(data_plane: &str) -> Result<&'static str> {
 }
 
 fn apply_overlay(dir: &str) -> Result<()> {
-    support::apply_rendered(&support::render_overlay(dir)?)
+    support::apply_rendered(&support::render_overlay(&support::layer_of(dir)?)?)
 }
 
 fn settle_broker() -> Result<()> {

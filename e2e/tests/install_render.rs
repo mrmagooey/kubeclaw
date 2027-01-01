@@ -5909,3 +5909,48 @@ fn e2e_manifests_point_the_exports_component_at_the_garage_fixture() {
     let prod = kustomize("deploy/overlays/production");
     assert!(!prod.contains("KUBECLAW_EXPORTS") && !prod.contains("kubeclaw-garage"));
 }
+
+// The e2e layers `e2e/with-hubble/*` (harness_layer_dir): each e2e overlay plus the Cilium flow reader, and nothing else.
+#[test]
+fn the_with_hubble_layers_add_only_the_flow_reader_to_each_e2e_overlay() {
+    for overlay in ["manifests", "manifests-replicas", "manifests-ha", "manifests-envoy"] {
+        let bare = yaml_docs(&kustomize(&format!("e2e/{overlay}")));
+        let layer = yaml_docs(&kustomize(&format!("e2e/with-hubble/{overlay}")));
+        let (bare_keys, layer_keys) = (object_keys(&bare), object_keys(&layer));
+        assert!(bare_keys.is_subset(&layer_keys), "{overlay}: the layer drops objects of the overlay");
+        let added: std::collections::BTreeSet<String> = layer_keys.difference(&bare_keys).cloned().collect();
+        let want: std::collections::BTreeSet<String> = [
+            "Namespace/kubeclaw-flow-reader",
+            "ServiceAccount/kubeclaw-flow-reader",
+            "Role/kubeclaw-flow-reader",
+            "RoleBinding/kubeclaw-flow-reader",
+            "DaemonSet/kubeclaw-flow-reader",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(added, want, "{overlay}");
+        // The reader runs the e2e build, in its own namespace; the install stays in kubeclaw-e2e.
+        let ds = find_obj(&layer, "DaemonSet", "kubeclaw-flow-reader");
+        assert_eq!(ds["metadata"]["namespace"].as_str(), Some("kubeclaw-flow-reader"), "{overlay}");
+        assert_eq!(pod_spec(&ds)["containers"][0]["image"].as_str(), Some("kubeclaw-flow-reader:e2e"), "{overlay}");
+        let coordinator = find_obj(&layer, "Deployment", "coordinator");
+        assert_eq!(coordinator["metadata"]["namespace"].as_str(), Some("kubeclaw-e2e"), "{overlay}");
+        assert_eq!(find_obj(&layer, "Role", "kubeclaw-flow-reader")["metadata"]["namespace"].as_str(), Some("kubeclaw-e2e"), "{overlay}");
+        let env = pod_spec(&coordinator)["containers"][0]["env"].clone();
+        assert!(
+            env.as_sequence().unwrap().iter().any(|e| e["name"].as_str() == Some("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT")),
+            "{overlay}: the coordinator lacks the reader's service account"
+        );
+        let ingress = find_obj(&layer, "NetworkPolicy", "coordinator-gateway-ingress");
+        let opens_9003 = ingress["spec"]["ingress"].as_sequence().unwrap().iter().any(|r| {
+            r["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"].as_str() == Some("kubeclaw-flow-reader")
+                && r["ports"][0]["port"].as_i64() == Some(9003)
+        });
+        assert!(opens_9003, "{overlay}: no ingress rule for the reader on 9003");
+        // Nothing else about the bare overlay's coordinator changed: the same replicas and strategy.
+        let bare_c = find_obj(&bare, "Deployment", "coordinator");
+        assert_eq!(bare_c["spec"]["replicas"], coordinator["spec"]["replicas"], "{overlay}");
+        assert_eq!(bare_c["spec"]["strategy"], coordinator["spec"]["strategy"], "{overlay}");
+    }
+}
