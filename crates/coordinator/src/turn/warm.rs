@@ -663,7 +663,8 @@ async fn start(
         work: warm_volumes::work_source(&mounts),
         mounts,
         scope: scope.clone(),
-        // Belt-and-braces: warm::profile_gate already keeps a changed gate from claiming or starting a profile pod.
+        // The gate dispatch checked (profile_gate); the runner refuses the pod if a reload changed it since, so the pod's fingerprint
+        // posture matches its labels.
         egress_admitted: egress.cloned(),
     };
     let fail = |text: &'static str| start_failed(deps, entry, &row, text);
