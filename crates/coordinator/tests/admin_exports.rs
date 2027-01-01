@@ -660,9 +660,11 @@ async fn an_operator_needs_read_to_read_and_admin_to_delete() {
 
 #[tokio::test]
 async fn content_routes_stream_outside_the_request_timeout() {
+    // The request timeout also covers the logins `world_with` makes (password hashing): it is long enough for them on a loaded
+    // runner, and the five delayed chunks (5 x 2 s) still outlast it.
     let w = world_with(
-        Duration::from_millis(400),
-        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(8),
         Duration::from_secs(30),
     )
     .await;
@@ -686,7 +688,7 @@ async fn content_routes_stream_outside_the_request_timeout() {
         assert_eq!(got.status, 200, "{path}");
         assert_eq!(got.body, data, "{path}");
         assert!(
-            started.elapsed() > Duration::from_secs(1),
+            started.elapsed() > Duration::from_secs(8),
             "{path} took {:?}",
             started.elapsed()
         );
