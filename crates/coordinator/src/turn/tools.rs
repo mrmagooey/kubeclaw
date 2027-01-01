@@ -106,7 +106,8 @@ pub(crate) use {user_bail, user_err};
 /// sandbox tool's reasons are in `turn::sandbox`. Never names a profile or a grant.
 pub const AGENT_NO_BACKGROUND_IN_RUN: &str = "a run cannot start a background run";
 pub const AGENT_NO_NESTING: &str = "this run may not start subagents";
-pub const AGENT_NONE_AVAILABLE: &str = "no agent profile you may use is available here";
+/// Covers every other cause alike (the tool not granted, no profile you may use, no profile allowing that mode or model).
+pub const AGENT_NONE_AVAILABLE: &str = "no agent is available to you here";
 pub const BUILTIN_NOT_IN_KIND: &str = "it is not available in this kind of turn";
 pub const BUILTIN_NOT_IN_RUNS: &str = "built-in tools are not offered in agent runs";
 pub const BUILTIN_NOT_PERMITTED: &str = "you may not use it here";

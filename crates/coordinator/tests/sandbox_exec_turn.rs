@@ -867,6 +867,30 @@ async fn a_background_run_that_names_the_tool_parks_on_the_sandbox_approval() {
     assert!(w.jobs.received().is_empty(), "nothing ran");
 }
 
+/// The agent tools named where they were not offered: inside a background run `start_agent` can never be used and `run_agent` needs a
+/// nesting profile; on a turn with no agent grant the generic reason names no profile.
+#[tokio::test]
+async fn a_call_to_an_agent_tool_when_it_was_not_offered_says_why() {
+    const RUN: &str = "kubeclaw/run_agent";
+    let calls = vec![
+        StreamEvent::ToolCall { id: "a1".into(), name: START.into(), arguments: json!({"profile": "agt_flat", "task": "x"}) },
+        StreamEvent::ToolCall { id: "a2".into(), name: RUN.into(), arguments: json!({"profile": "agt_flat", "task": "x"}) },
+        StreamEvent::End { stop_reason: "tool_use".into() },
+    ];
+    let w = bg_world(&[("agt_flat", vec![])], vec![("task-agt_flat".into(), vec![calls, text_turn("done")])]).await;
+    start_all(&w).await;
+    let last = w.router.run_reqs.lock().unwrap().last().cloned().expect("the run asked its model twice");
+    let not_offered = |tool: &str, reason: &str| format!("{tool} is not offered on this turn: {reason}");
+    assert_eq!(result_text(&last, "a1"), not_offered(START, kubeclaw_coordinator::turn::tools::AGENT_NO_BACKGROUND_IN_RUN));
+    assert_eq!(result_text(&last, "a2"), not_offered(RUN, kubeclaw_coordinator::turn::tools::AGENT_NO_NESTING));
+
+    let w = world(vec![batch(vec![StreamEvent::ToolCall { id: "a3".into(), name: RUN.into(), arguments: json!({"profile": "secret_prof", "task": "x"}) }]), done()], vec![], Opts::default()).await;
+    run(&w).await;
+    let (text, is_error) = seen(&w, "a3");
+    assert_eq!((text.as_str(), is_error), (not_offered(RUN, kubeclaw_coordinator::turn::tools::AGENT_NONE_AVAILABLE).as_str(), true));
+    assert!(!text.contains("secret_prof"), "{text}");
+}
+
 #[tokio::test]
 async fn a_profile_with_a_star_never_gets_the_sandbox_tool() {
     let w = bg_world(
