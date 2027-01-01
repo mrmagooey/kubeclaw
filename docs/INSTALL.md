@@ -231,7 +231,7 @@ can be set on a chart install. A name the chart already sets on the coordinator 
 
 **Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
 (`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), admin clients in other namespaces (`coordinator.adminClients`), extra coordinator volumes and mounts
-(`coordinator.extraVolumes`, `coordinator.extraVolumeMounts`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
+(`coordinator.extraVolumes`, `coordinator.extraVolumeMounts`), egress profiles (`coordinator.egressProfiles`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
 are not values: use your own kustomize overlay on `deploy/overlays/production` or a Helm post-renderer. **Uninstall:** `helm uninstall kubeclaw -n kubeclaw`
 leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not delete the namespace; remove them yourself when you mean to
 ([Uninstall](#uninstall)).
@@ -4369,6 +4369,8 @@ A tool or sandbox that needs a profile pod is refused in a run whose task has a 
 A bound pod keeps `kubeclaw.io/workload=true` (so it keeps the static policy) and gains the label `kubeclaw.io/egress-profile` (value: the profile name). NetworkPolicies are additive, so your policy adds to the static one.
 
 The coordinator fails closed at startup (and says why) when the path is set but empty, the file is unreadable or not valid JSON, it fails schema validation, a profile name is listed twice, or a tool name is bound more than once anywhere in the file (two profiles, two images, or the same pair twice). The file is read once at startup. For each binding whose image has no `@sha256:` it logs a WARN (`not digest-pinned`): a mutable tag can be repointed, and the binding then follows the new image. It also logs one INFO line per profile, and `egress_profile=<p> tool=<t> image=<i> job=<j>` for every profiled Job it spawns.
+
+**With the Helm chart.** Set `coordinator.egressProfiles` to the file's JSON (`--set-file coordinator.egressProfiles=profiles.json`): the chart renders the ConfigMap `kubeclaw-egress-profiles`, mounts it as a directory at `/etc/kubeclaw/egress-profiles` (never `subPath`: only a directory mount sees the kubelet's updates of the file) and sets `KUBECLAW_EGRESS_PROFILES_PATH`. The file is read at start: after changing the value, `kubectl rollout restart deployment/coordinator`. The NetworkPolicy of each profile is yours to apply (below); the chart renders none.
 
 ### The NetworkPolicy you write
 

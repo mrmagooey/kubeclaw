@@ -1,0 +1,16 @@
+{{- /*
+  Hand-written (no counterpart in deploy/; the generator neither writes nor compares it). The egress profiles file
+  (KUBECLAW_EGRESS_PROFILES_PATH, docs/INSTALL.md "Operating egress profiles") as the ConfigMap kubeclaw-egress-profiles, rendered only
+  when coordinator.egressProfiles is set. The generated coordinator Deployment mounts it as a DIRECTORY at /etc/kubeclaw/egress-profiles
+  (never subPath, so the kubelet's updates of the file reach the pod) and sets the variable. The chart does not validate the JSON: the
+  coordinator refuses a bad file at startup.
+*/ -}}
+{{- with .Values.coordinator.egressProfiles }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeclaw-egress-profiles
+  namespace: {{ $.Release.Namespace | quote }}
+data:
+  profiles.json: |{{ . | trimSuffix "\n" | nindent 4 }}
+{{- end }}

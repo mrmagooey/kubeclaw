@@ -106,6 +106,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 - Admin/API: `GET /v1/tool-calls/:id` gains `job_name`, the Kubernetes Job the call ran in (or `null`).
 - Operator change (chart, opt-in): `coordinator.adminClients` adds NetworkPolicy peers to the admin listener's (9002) ingress rule, for admin clients in other namespaces.
 - Operator change (chart): `coordinator.extraVolumes` and `coordinator.extraVolumeMounts` mount operator files (a capability CA bundle, a listener certificate and key) into the coordinator.
+- Operator change (chart, opt-in): `coordinator.egressProfiles` (the egress profiles JSON) renders the ConfigMap `kubeclaw-egress-profiles`, its directory mount at `/etc/kubeclaw/egress-profiles` (never `subPath`) and `KUBECLAW_EGRESS_PROFILES_PATH`.
 
 ### Changed
 
