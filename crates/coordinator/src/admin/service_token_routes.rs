@@ -1,8 +1,10 @@
 //! `POST /admin/registry/capabilities/:name/service-token[/rotate]` (spec §4.10):
 //! mint the long-lived service delegation token a capability uses for
-//! background (turn-less) gateway calls. Gated by `admin:capabilities`.
+//! background (turn-less) gateway calls. Gated by `admin:capabilities` and the
+//! escalation guard: the actor must dominate the grants of `svc:<cap>`.
 
 use super::error::AdminError;
+use super::escalation;
 use super::strict::{AdminPath, NoParams, OptionalStrictJson, StrictQuery};
 use super::service_principal::ensure_default_buckets;
 use super::access::Authed;
@@ -12,7 +14,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_store::registry::WorkloadDecl;
-use kubeclaw_store::{identity, registry};
+use kubeclaw_store::{identity, registry, PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,6 +111,64 @@ async fn refuse_if_disabled(state: &AdminState, capability: &str) -> Result<(), 
     }
 }
 
+/// The path name must make a valid `svc:<name>` principal (the store's rule), checked before any read so both routes
+/// answer `400 invalid_name` (field `name`) instead of a 404 or a 500. The message is the store's own text.
+fn require_principal_name(capability: &str) -> Result<(), AdminError> {
+    let svc = format!("svc:{capability}");
+    if kubeclaw_store::rbac::valid_service_principal_name(&svc) {
+        Ok(())
+    } else {
+        Err(AdminError::bad_request(
+            "invalid_name",
+            format!("{svc:?} is not a valid service principal name"),
+        )
+        .with_field("name"))
+    }
+}
+
+/// Minting or rotating hands the caller a bearer credential that acts as `svc:<capability>`, with every grant that
+/// principal holds. So the actor's effective grants must dominate the principal's -- the rule of the role, binding
+/// and workload guards (403 escalation_refused + the NotDominated message, one escalation log line and deny audit
+/// row). A principal with no grants needs nothing more than `admin:capabilities`; `admin:*` always dominates.
+/// Service principals are never group members or delegates, so their effective grants are their full reach. A read
+/// failure fails closed (500).
+async fn guard_service_principal(
+    state: &AdminState,
+    actor: PrincipalId,
+    capability: &str,
+    svc_id: uuid::Uuid,
+    action: &'static str,
+) -> Result<(), AdminError> {
+    let internal = |e: anyhow::Error| {
+        tracing::error!(error = ?e, capability = ?capability, action, "service-token escalation check failed");
+        AdminError::internal()
+    };
+    let actor_grants = state
+        .policy
+        .effective_grants(actor)
+        .await
+        .map_err(internal)?;
+    let target_grants = state
+        .policy
+        .effective_grants(PrincipalId(svc_id))
+        .await
+        .map_err(internal)?;
+    if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+        escalation::log_refusal(&state.pool, actor, "capability", capability, action, &err).await;
+        return Err(AdminError::forbidden_because(
+            "escalation_refused",
+            err.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Order: 400 invalid_name, 400 invalid_ttl, 404 unregistered, 409 capability_has_workload, create the principal
+/// (idempotent), 409 service_principal_disabled, 403 escalation_refused, then the re-read, the default buckets and
+/// the token. The escalation guard runs after `create_service_principal` on purpose: a refusal is only possible when
+/// the principal already existed (one created by this very call has a fresh id and no bindings, so an empty grant
+/// set that is always dominated), and then the create wrote nothing. So a refused mint writes no row, bucket or
+/// token, and the check runs against the exact id the token would name, with no lookup-then-create gap.
 pub async fn mint_service_token_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: admin, .. }: Authed,
@@ -116,6 +176,7 @@ pub async fn mint_service_token_route(
     StrictQuery(_): StrictQuery<NoParams>,
     OptionalStrictJson(body): OptionalStrictJson<ServiceTokenRequest>,
 ) -> Result<(StatusCode, Json<ServiceTokenResponse>), AdminError> {
+    require_principal_name(&capability)?;
     let ttl = ttl(&body)?;
     let Some(manifest) = registry::get_capability(&state.pool, &capability)
         .await
@@ -132,6 +193,7 @@ pub async fn mint_service_token_route(
     if !svc.created {
         refuse_if_disabled(&state, &capability).await?;
     }
+    guard_service_principal(&state, admin, &capability, svc.id, "mint_service_token").await?;
     // Mint/delete race: the capability may have been deleted (and its
     // principal retired) since the check above. Retire again and 404.
     // Mint/put-workload race (spec invariant 9): this re-read happens AFTER the epoch was read, so a put that added
@@ -153,6 +215,11 @@ pub async fn mint_service_token_route(
     mint(&state, &capability, svc.id, svc.token_epoch, ttl).map(|j| (StatusCode::CREATED, j))
 }
 
+/// Order: 400 invalid_name, 409 service_principal_disabled, 400 invalid_ttl (legacy capabilities), 403
+/// escalation_refused, then the epoch bump (404 when there is no principal), the default buckets and the token. So a
+/// refused rotate bumps no epoch, repairs no bucket and mints nothing. A grant bound to the principal between the
+/// guard and the epoch bump is not seen; binding it already required an actor who dominates it (the same
+/// read-then-write shape as the workload guard).
 pub async fn rotate_service_token_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: admin, .. }: Authed,
@@ -160,6 +227,7 @@ pub async fn rotate_service_token_route(
     StrictQuery(_): StrictQuery<NoParams>,
     OptionalStrictJson(body): OptionalStrictJson<ServiceTokenRequest>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
+    require_principal_name(&capability)?;
     refuse_if_disabled(&state, &capability).await?;
     // ponytail: a pre-rotate read is only a hint for whether `ttl_secs` is validated up front (a workload rotate
     // ignores it); the response shape below is decided from the POST-rotate manifest.
@@ -172,6 +240,12 @@ pub async fn rotate_service_token_route(
     } else {
         Some(ttl(&body)?)
     };
+    if let Some(id) = identity::service_principal_id(&state.pool, &capability)
+        .await
+        .map_err(|_| AdminError::internal())?
+    {
+        guard_service_principal(&state, admin, &capability, id, "rotate_service_token").await?;
+    }
     let Some(svc) = identity::rotate_service_token_epoch(&state.pool, &capability)
         .await
         .map_err(|e| {
@@ -212,7 +286,7 @@ pub async fn rotate_service_token_route(
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
-    const CODES: &[&str] = &["capability_has_workload", "service_principal_disabled", "invalid_ttl", "invalid_name"];
+    const CODES: &[&str] = &["capability_has_workload", "service_principal_disabled", "invalid_ttl", "invalid_name", "escalation_refused"];
     let body = obj_opt(vec![], vec![("ttl_secs", integer())]);
     vec![
         doc("POST", "/admin/registry/capabilities/:name/service-token", "Mint a service token for a capability (shown once).", "registry")
