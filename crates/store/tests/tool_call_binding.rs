@@ -110,7 +110,14 @@ async fn bound_start(
     bound: &BoundTask,
     deadline_seconds: u64,
 ) -> CreateOutcome {
-    bound_start_capped(w, run_id, bound, deadline_seconds, task::MAX_RUNNING_TASKS_PER_PRINCIPAL).await
+    bound_start_capped(
+        w,
+        run_id,
+        bound,
+        deadline_seconds,
+        task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    )
+    .await
 }
 
 /// [`bound_start`] with the key user's running-task cap set to `cap`.
