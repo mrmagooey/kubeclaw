@@ -43,7 +43,8 @@
 #   keeps    the profile, Cilium, the registry addon, every Secret (conduit-registration is random per cluster and Conduit
 #            only reads it at start, so regenerating it would break the matrix tests; broker-signing-key and the marker
 #            annotations are the tests' adoption state; dynamic-ca and the acme-tls dir match the running fixtures), the
-#            host fixture containers, and the DB unless --reset-db.
+#            host fixture containers (a stopped one is started; a missing one is refused: run cluster-up.sh), and the DB
+#            unless --reset-db.
 #
 # Safety: the profile must exist and pass the same ownership check cluster-up.sh runs before it deletes one (harness-lib.sh);
 # nothing is deleted except recorded port-forwards and, with --reset-db, the harness's own Postgres pod and signing-key Secret.
@@ -92,9 +93,23 @@ if [ -n "${actual_subnet}" ] && [[ " ${actual_subnet} " != *" ${HARNESS_SUBNET} 
 fi
 if [ "${HARNESS_HOST_FIXTURES}" = 1 ]; then
   for c in "${HARNESS_CONTAINERS[@]}"; do
+    # A fixture that exists on this profile's network but is stopped (a host reboot) is started: it keeps its fixed address.
+    # A missing one, or one on another network, is refused.
+    why=
     running="$(host_docker inspect -f '{{.State.Running}}' "${c}" 2>/dev/null || true)"
+    if [ "${running}" = false ] && harness_container_on_profile_network "${c}"; then
+      if dry_run; then
+        echo "DRY-RUN would: docker start ${c} (stopped host fixture)"
+        running=true
+      elif host_docker start "${c}" >/dev/null; then
+        echo "== host fixture ${c} was stopped: started it =="
+        running="$(host_docker inspect -f '{{.State.Running}}' "${c}" 2>/dev/null || true)"
+      else
+        why=" (docker start failed)"
+      fi
+    fi
     if [ "${running}" != true ] || ! harness_container_on_profile_network "${c}"; then
-      echo "cluster-refresh: host fixture ${c} is not running on ${PROFILE}'s network; a refresh does not recreate fixtures, run e2e/cluster-up.sh" >&2
+      echo "cluster-refresh: host fixture ${c} is not running on ${PROFILE}'s network${why}; a refresh does not recreate fixtures, run e2e/cluster-up.sh" >&2
       exit 1
     fi
   done
