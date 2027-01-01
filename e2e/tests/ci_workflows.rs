@@ -383,11 +383,21 @@ fn permissions_are_read_only_and_runners_are_hosted_or_the_large_runner_variable
                     .map(|m| {
                         m.iter()
                             .filter(|(_, v)| v.as_str() != Some("read"))
-                            .map(|(k, v)| format!("{}: {}", k.as_str().unwrap_or("?"), v.as_str().unwrap_or("?")))
+                            .map(|(k, v)| {
+                                format!(
+                                    "{}: {}",
+                                    k.as_str().unwrap_or("?"),
+                                    v.as_str().unwrap_or("?")
+                                )
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
-                let allowed: &[&str] = if f == IMAGES && name == IMAGES_JOB { &["packages: write"] } else { &[] };
+                let allowed: &[&str] = if f == IMAGES && name == IMAGES_JOB {
+                    &["packages: write"]
+                } else {
+                    &[]
+                };
                 assert!(
                     writes.iter().all(|w| allowed.contains(&w.as_str())),
                     "{f}: job {name} widens permissions: {p:?}"
@@ -581,12 +591,27 @@ fn images_workflow_builds_the_three_core_targets_and_publishes_only_on_a_push() 
     let push = get(on, "push").expect("images.yml: on.push");
     let seq = |v: Option<&Value>| -> Vec<String> {
         v.and_then(Value::as_sequence)
-            .map(|s| s.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .map(|s| {
+                s.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default()
     };
-    assert_eq!(seq(get(push, "branches")), ["main"], "images.yml publishes from main only");
-    assert_eq!(seq(get(push, "tags")), ["v*.*.*"], "images.yml: version tags");
-    assert!(get(on, "pull_request").is_some(), "images.yml: pull requests build");
+    assert_eq!(
+        seq(get(push, "branches")),
+        ["main"],
+        "images.yml publishes from main only"
+    );
+    assert_eq!(
+        seq(get(push, "tags")),
+        ["v*.*.*"],
+        "images.yml: version tags"
+    );
+    assert!(
+        get(on, "pull_request").is_some(),
+        "images.yml: pull requests build"
+    );
 
     let all = jobs(&doc);
     assert_eq!(all.len(), 1, "images.yml: one job");
@@ -599,17 +624,35 @@ fn images_workflow_builds_the_three_core_targets_and_publishes_only_on_a_push() 
         let run = get(s, "run").and_then(Value::as_str).unwrap_or("");
         let with = |k: &str| get(s, "with").and_then(|w| get(w, k));
         if uses.starts_with("docker/build-push-action@") {
-            assert_eq!(with("file").and_then(Value::as_str), Some("e2e/images.Dockerfile"), "the targets scripts/release.sh builds");
-            assert_ne!(with("push").and_then(Value::as_bool), Some(true), "a build step never pushes; the publish step does");
-            assert_eq!(with("load").and_then(Value::as_bool), Some(true), "built images are loaded for the smoke check");
+            assert_eq!(
+                with("file").and_then(Value::as_str),
+                Some("e2e/images.Dockerfile"),
+                "the targets scripts/release.sh builds"
+            );
+            assert_ne!(
+                with("push").and_then(Value::as_bool),
+                Some(true),
+                "a build step never pushes; the publish step does"
+            );
+            assert_eq!(
+                with("load").and_then(Value::as_bool),
+                Some(true),
+                "built images are loaded for the smoke check"
+            );
             assert_eq!(
                 with("build-args").and_then(Value::as_str),
                 Some("CARGO_BUILD_JOBS=4"),
                 "every target caps the compiler jobs the same way (a different build argument would not share the builder stage)"
             );
-            targets.push(with("target").and_then(Value::as_str).expect("a target").to_string());
+            targets.push(
+                with("target")
+                    .and_then(Value::as_str)
+                    .expect("a target")
+                    .to_string(),
+            );
         }
-        let publishes = uses.starts_with("docker/login-action@") || run.contains("ci-images.sh publish");
+        let publishes =
+            uses.starts_with("docker/login-action@") || run.contains("ci-images.sh publish");
         if publishes {
             gated += 1;
             assert_eq!(
@@ -623,7 +666,13 @@ fn images_workflow_builds_the_three_core_targets_and_publishes_only_on_a_push() 
     assert_eq!(targets, ["broker", "coordinator", "operator"]);
     assert_eq!(gated, 2, "images.yml: one login step and one publish step");
     let script = read("scripts/ci-images.sh");
-    assert!(script.contains("NAMES=(broker coordinator operator)"), "scripts/ci-images.sh publishes the same three");
+    assert!(
+        script.contains("NAMES=(broker coordinator operator)"),
+        "scripts/ci-images.sh publishes the same three"
+    );
     let release = read("scripts/release.sh");
-    assert!(release.contains("CORE_NAMES=(broker coordinator operator)"), "scripts/release.sh builds the same three");
+    assert!(
+        release.contains("CORE_NAMES=(broker coordinator operator)"),
+        "scripts/release.sh builds the same three"
+    );
 }
