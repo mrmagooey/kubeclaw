@@ -392,6 +392,48 @@ async fn a_flag_set_after_promotion_cancels_the_turn_through_the_gate() {
     );
 }
 
+/// The wiring keeps the stage's egress profiles handle: the admin state (whose handle the reload loop installs into) shares it, so an
+/// install through the stage's handle is what every later admin decision reads. (`main` passes the same handle to the Kubernetes runner.)
+#[tokio::test]
+async fn the_wiring_shares_the_stage_egress_profiles_handle() {
+    use kubeclaw_broker::{Catalog, KeyRing};
+    use kubeclaw_coordinator::server::{build_wiring, Base, Externals};
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    let mut cfg = server_world::config();
+    cfg.database_url = url.clone();
+    let handle = kubeclaw_coordinator::egress::EgressProfilesHandle::default();
+    let wiring = build_wiring(
+        Base {
+            params: server_world::params(cfg),
+            pool: pool.clone(),
+            readiness: kubeclaw_coordinator::readiness::Readiness::new(kubeclaw_coordinator::readiness::CHECK_INTERVAL),
+            singleton: None,
+            replica: None,
+            early_health: None,
+            catalog: Catalog::default(),
+            keyring: KeyRing::generate("k1"),
+            egress_profiles: handle.clone(),
+        },
+        Externals {
+            jobs: Arc::new(kubeclaw_coordinator::jobs::FakeJobRunner::new(Default::default())),
+            token_reviewer: trusting(),
+            llm: Arc::new(kubeclaw_coordinator::llm::FakeLlm::scripted(vec![])),
+        },
+    )
+    .await
+    .unwrap();
+    let installed = Arc::new(
+        kubeclaw_coordinator::egress::EgressProfiles::parse(
+            &json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": "i"}]}]}).to_string(),
+        )
+        .unwrap(),
+    );
+    handle.install(installed.clone());
+    assert!(Arc::ptr_eq(&wiring.admin_state.egress_profiles.snapshot(), &installed), "one shared handle");
+}
+
 #[tokio::test]
 async fn build_components_creates_the_bus_before_the_turn_control() {
     use kubeclaw_broker::{Catalog, KeyRing};
