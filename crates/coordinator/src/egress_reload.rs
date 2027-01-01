@@ -120,12 +120,39 @@ impl Reloader {
     }
 }
 
+/// Names, with one WARN each, the registry tools that declare `network: "profile"` and the `network: profile` sandboxes that no
+/// binding in `profiles` names (`egress::unbound_declared_lines`). Run at startup and after every applied reload. A database error is
+/// one WARN, never fatal.
+pub async fn log_unbound_declared(pool: &sqlx::PgPool, profiles: &EgressProfiles) {
+    let listed = async {
+        let tools = kubeclaw_store::registry::list_tools(pool).await?;
+        let sandboxes = kubeclaw_store::sandbox::list(pool).await?;
+        anyhow::Ok((tools, sandboxes))
+    };
+    let (tools, sandboxes) = match listed.await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list the tools that declare network: profile; unbound ones are not named");
+            return;
+        }
+    };
+    let tools: Vec<&str> = tools.iter().filter(|t| t.network.is_some()).map(|t| t.name.as_str()).collect();
+    let sandboxes: Vec<&str> =
+        sandboxes.iter().filter(|s| s.network == "profile").map(|s| s.name.as_str()).collect();
+    for line in crate::egress::unbound_declared_lines(profiles, &tools, &sandboxes) {
+        tracing::warn!("{line}");
+    }
+}
+
 /// Starts `egress_profiles_reload`: the first look is one `every` after start (the startup load just read the file); it ends on
-/// the shutdown signal. A pass is `Failed` while the file is refused, so `kubeclaw_loop_passes_total` shows it too.
+/// the shutdown signal. A pass is `Failed` while the file is refused, so `kubeclaw_loop_passes_total` shows it too. `on_applied`
+/// is called with the installed profiles after each look that applied new content (never on an unchanged, equal, refused or
+/// unreadable file).
 pub fn spawn(
     path: PathBuf,
     handle: EgressProfilesHandle,
     every: Duration,
+    on_applied: impl Fn(Arc<EgressProfiles>) + Send + Sync + 'static,
     shutdown: kubeclaw_broker::shutdown::Shutdown,
 ) -> tokio::task::JoinHandle<()> {
     crate::supervise::spawn_loop("egress_profiles_reload", move |loop_handle| async move {
@@ -141,7 +168,9 @@ pub fn spawn(
                     break;
                 }
             }
-            reloader.tick();
+            if reloader.tick() == TickOutcome::Applied {
+                on_applied(reloader.handle.snapshot());
+            }
             loop_handle.pass(if reloader.rejected() {
                 crate::supervise::PassResult::Failed
             } else {
@@ -395,7 +424,10 @@ mod tests {
         let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
         let failed = loop_metric("kubeclaw_loop_passes_total", ",result=\"failed\"");
         let ok = loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"");
-        let join = spawn(path.clone(), h.clone(), Duration::from_millis(20), shutdown);
+        let applied = Arc::new(std::sync::Mutex::new(Vec::<Arc<EgressProfiles>>::new()));
+        let seen = applied.clone();
+        let on_applied = move |p: Arc<EgressProfiles>| seen.lock().unwrap().push(p);
+        let join = spawn(path.clone(), h.clone(), Duration::from_millis(20), on_applied, shutdown);
         let wait = |cond: Box<dyn Fn() -> bool + Send>| async move {
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !cond() {
@@ -420,6 +452,27 @@ mod tests {
             loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"") > ok
         }))
         .await;
+        assert_eq!(applied.lock().unwrap().len(), 1, "a refused file is not applied; the valid one is, once");
+        assert!(bound(&EgressProfilesHandle::from(applied.lock().unwrap()[0].clone()), "img:2"), "it gets the installed profiles");
+        // An equal file (only whitespace differs) and a refused one: no call.
+        let passes = |n: u64| {
+            let start = loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"")
+                + loop_metric("kubeclaw_loop_passes_total", ",result=\"failed\"");
+            move || {
+                loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"")
+                    + loop_metric("kubeclaw_loop_passes_total", ",result=\"failed\"")
+                    >= start + n
+            }
+        };
+        std::fs::write(&path, format!("{}\n", v("img:2"))).unwrap();
+        wait(Box::new(passes(3))).await;
+        std::fs::write(&path, "not json").unwrap();
+        wait(Box::new(passes(3))).await;
+        assert_eq!(applied.lock().unwrap().len(), 1, "an equal, unchanged or refused file calls nothing");
+        std::fs::write(&path, v("img:3")).unwrap();
+        let h3 = h.clone();
+        wait(Box::new(move || bound(&h3, "img:3"))).await;
+        assert_eq!(applied.lock().unwrap().len(), 2, "each applied content calls once");
         assert_eq!(loop_metric("kubeclaw_loop_running", ""), 1);
         trigger.fire();
         tokio::time::timeout(Duration::from_secs(10), join)

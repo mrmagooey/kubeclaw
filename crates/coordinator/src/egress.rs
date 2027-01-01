@@ -389,6 +389,25 @@ pub fn log_loaded(profiles: &EgressProfiles) {
     }
 }
 
+/// One WARN text per row that requires a binding and that no binding names: `tools` are the registry tools that declare
+/// `network: "profile"` (key: the name), `sandboxes` the `network: profile` sandboxes (key: `sandbox:<name>`). Callers pass only
+/// declaring rows, in name order; tools first. A name bound to another image is not named here (its calls fail the image check,
+/// which the PUT warning and the refusal already say).
+pub fn unbound_declared_lines(profiles: &EgressProfiles, tools: &[&str], sandboxes: &[&str]) -> Vec<String> {
+    let tools = tools.iter().filter(|t| profiles.binding_for(t).is_none()).map(|t| {
+        format!("tool '{t}' declares network: profile but no egress profile binds it; its calls are refused until one does")
+    });
+    let sandboxes = sandboxes
+        .iter()
+        .filter(|s| profiles.binding_for(&format!("sandbox:{s}")).is_none())
+        .map(|s| {
+            format!(
+                "sandbox '{s}' has network: profile but no egress profile binds 'sandbox:{s}'; its calls are refused until one does"
+            )
+        });
+    tools.chain(sandboxes).collect()
+}
+
 /// The one shared, swappable copy of the loaded profiles. Every reader takes a `snapshot` per decision, so one decision never
 /// mixes two versions of the file; the reload loop `install`s a new version for every later snapshot.
 #[derive(Debug, Clone, Default)]
@@ -431,6 +450,25 @@ mod tests {
 
     fn nmap(profile: &str, tool: &str, image: &str) -> serde_json::Value {
         json!({"name": profile, "tools": [{"name": tool, "image": image}]})
+    }
+
+    #[test]
+    fn unbound_declared_lines_name_only_declared_rows_without_a_binding() {
+        let p = EgressProfiles::parse(&file(json!([
+            {"name": "scan", "tools": [{"name": "bound", "image": DIGEST}, {"name": "box", "image": DIGEST},
+                                       {"name": "sandbox:boxed", "image": DIGEST}]}
+        ])))
+        .unwrap();
+        assert_eq!(
+            unbound_declared_lines(&p, &["a_tool", "bound", "z_tool"], &["box", "boxed"]),
+            vec![
+                "tool 'a_tool' declares network: profile but no egress profile binds it; its calls are refused until one does",
+                "tool 'z_tool' declares network: profile but no egress profile binds it; its calls are refused until one does",
+                "sandbox 'box' has network: profile but no egress profile binds 'sandbox:box'; its calls are refused until one does",
+            ],
+            "a bound tool is not named; a sandbox is looked up under sandbox:<name>, never its bare name; order is kept"
+        );
+        assert!(unbound_declared_lines(&EgressProfiles::default(), &[], &[]).is_empty());
     }
 
     #[test]

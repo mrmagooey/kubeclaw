@@ -1091,6 +1091,26 @@ async fn a_declaring_background_tool_without_a_binding_creates_no_task() {
     assert_eq!(tasks, 0, "no task row was queued");
 }
 
+/// At startup and after each applied reload the coordinator names every declaring tool that no binding names, once each; a bound one
+/// and an undeclared one are not named.
+#[tokio::test]
+async fn a_declaring_tool_without_a_binding_is_named_at_load() {
+    let log = shared_log_buf();
+    let w = world(vec![]).await;
+    declare_network(&w, "plain", false).await;
+    let line = "tool 'plain' declares network: profile but no egress profile binds it; its calls are refused until one does";
+    let count = |needle: &str| {
+        String::from_utf8_lossy(&log.lock().unwrap()).lines().filter(|l| l.contains(needle) && l.contains("WARN")).count()
+    };
+    let before = count(line);
+    kubeclaw_coordinator::egress_reload::log_unbound_declared(&w.pool, &kubeclaw_coordinator::egress::EgressProfiles::default()).await;
+    assert_eq!(count(line), before + 1, "one line for the unbound declaring tool");
+    assert_eq!(count("tool 'reg_gated' declares network: profile"), 0, "an undeclared tool is never named");
+    let bound = profiles(json!({"profiles": [{"name": "scan", "tools": [{"name": "plain", "image": tool_image("plain")}]}]}));
+    kubeclaw_coordinator::egress_reload::log_unbound_declared(&w.pool, &bound).await;
+    assert_eq!(count(line), before + 1, "a bound tool is not named");
+}
+
 const CHANGED_PLAIN: &str =
     "the operator's egress profile for 'reg_gated' changed while this call was being started; call the tool again";
 
