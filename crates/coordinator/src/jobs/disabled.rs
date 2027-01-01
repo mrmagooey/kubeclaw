@@ -66,6 +66,7 @@ mod tests {
             turn_id: "turn".into(),
             workspace: "/w".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let r = DisabledJobRunner

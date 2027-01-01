@@ -62,6 +62,7 @@ mod volume_tests {
             turn_id: "turn-00000001".into(),
             workspace: "/workspace/turn-00000001".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 

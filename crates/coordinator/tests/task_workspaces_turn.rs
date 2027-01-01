@@ -341,6 +341,7 @@ fn invocation() -> ToolInvocation {
         mounts: vec![],
         job_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        egress_admitted: None,
     }
 }
 
@@ -899,6 +900,7 @@ async fn seed_busy(w: &W, sandbox: &str, task: Option<Uuid>) -> (store::WarmRow,
             mounts: Vec::new(),
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -1805,6 +1807,7 @@ async fn a_live_holder_of_the_same_key_loops_back_to_claim_instead_of_failing() 
             }],
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         },
         WarmPhase::Running,
         chrono::Utc::now(),

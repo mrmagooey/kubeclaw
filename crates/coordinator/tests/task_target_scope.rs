@@ -2075,7 +2075,7 @@ mod calls {
             .strip_prefix(entry_fp(&m).as_str())
             .expect("the row carries the sandbox fingerprint")
             .to_string();
-        assert!(suffix.starts_with("|scope:"), "{fp}");
+        assert!(suffix.starts_with("|egress:") && suffix.contains("|scope:"), "{fp}");
         // The sandbox becomes `first_use`; the live row follows (same pod) and has the command approved.
         m.approval = "first_use".into();
         m.commands = json!({"mode": "allowlist", "allow": ["/bin/echo"]});

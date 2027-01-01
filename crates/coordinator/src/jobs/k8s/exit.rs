@@ -1049,6 +1049,7 @@ mod workspace_failed_tests {
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -1124,6 +1125,7 @@ mod tool_job_failed_tests {
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 

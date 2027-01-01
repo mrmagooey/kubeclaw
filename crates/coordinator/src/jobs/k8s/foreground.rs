@@ -178,7 +178,7 @@ impl K8sJobRunner {
         };
         // Ensures the task's network policies before any Secret or Job exists; a refusal here starts nothing.
         let profiles = self.egress.snapshot();
-        let egress = match self.egress_for_scope(&profiles, tool, &inv.scope).await {
+        let egress = match self.egress_for_scope(&profiles, tool, &inv.scope, inv.egress_admitted.as_ref()).await {
             Ok(c) => c,
             Err(r) => return Ok(egress_refusal_result(&job_name_for_log, tool, inv, r)),
         };
@@ -787,6 +787,7 @@ mod mock_apiserver_tests {
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -1777,6 +1778,7 @@ mod exec_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -2014,6 +2016,7 @@ mod job_then_secret_tests {
             turn_id: "turn-00000001".into(),
             workspace: "/workspace/turn-00000001".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -2622,6 +2625,7 @@ mod foreground_cap_tests {
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace/turn-00000001".to_string(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 

@@ -1671,6 +1671,7 @@ mod tests {
             turn_id: "turn-1".to_string(),
             workspace: "/workspace".to_string(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -2244,6 +2245,7 @@ mod tests {
             mounts: vec![VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: "/work".into(), read_only: false, volume_id: Some(id) }],
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
         assert_eq!(f.pods_with_volume(id).await.unwrap(), 1);
@@ -2266,6 +2268,7 @@ mod tests {
             mounts: vec![],
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
     }

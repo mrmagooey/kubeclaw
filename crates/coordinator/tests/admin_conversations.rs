@@ -710,7 +710,7 @@ async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunne
     })
     .unwrap();
     jobs.insert_warm_pod(
-        WarmPodSpec { pod_name: pod.clone(), warm_id: id, tool: entry.job_row("/", 60), lifetime: Duration::from_secs(3600), work: WorkSource::EmptyDir, mounts: Vec::new(), scope: kubeclaw_broker::ScopeClaim::Unscoped },
+        WarmPodSpec { pod_name: pod.clone(), warm_id: id, tool: entry.job_row("/", 60), lifetime: Duration::from_secs(3600), work: WorkSource::EmptyDir, mounts: Vec::new(), scope: kubeclaw_broker::ScopeClaim::Unscoped, egress_admitted: None },
         WarmPhase::Running,
         chrono::Utc::now(),
     );

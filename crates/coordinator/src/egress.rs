@@ -104,6 +104,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// 16 hex characters of SHA-256 over what a bound call's pod and approval depend on: the name, `dns`, `capabilities`, `ping`
+    /// and `requires_approval` (never the bindings). Content-derived, so every replica computes the same value for the same file.
+    pub fn posture(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let caps: Vec<&str> = self.capabilities.iter().map(|c| c.as_str()).collect();
+        let text = format!("{}|{}|{}|{}|{}", self.name, self.dns.as_str(), caps.join(","), self.ping, self.requires_approval);
+        hex::encode(&Sha256::digest(text.as_bytes())[..8])
+    }
+
     /// True when the profile lists `NET_RAW`: the only case that sets `allowPrivilegeEscalation: true`.
     pub fn net_raw(&self) -> bool {
         self.capabilities.contains(&Capability::NetRaw)
@@ -139,8 +148,24 @@ pub enum Resolution<'a> {
 pub enum EgressGate {
     #[default]
     Unbound,
-    Bound { profile: String, requires_approval: bool },
+    /// `posture` is `Profile::posture` of the profile: it changes whenever the pod a call would get changes.
+    Bound { profile: String, requires_approval: bool, posture: String },
     ImageMismatch { profile: String },
+}
+
+impl EgressGate {
+    /// The posture of a bound profile.
+    pub fn posture(&self) -> Option<&str> {
+        match self {
+            EgressGate::Bound { posture, .. } => Some(posture),
+            _ => None,
+        }
+    }
+}
+
+/// The model-visible refusal of a call whose profile changed (a reload) between its admission and its spawn. No image in the text.
+pub fn changed_message(key: &str) -> String {
+    format!("the operator's egress profile for '{key}' changed while this call was being started; call the tool again")
 }
 
 /// The model-visible refusal for a bound name whose registered image differs from the operator's binding.
@@ -270,9 +295,11 @@ impl EgressProfiles {
     pub fn gate(&self, name: &str, image: &str) -> EgressGate {
         match self.resolve(name, image) {
             Resolution::None => EgressGate::Unbound,
-            Resolution::Bound(p) => {
-                EgressGate::Bound { profile: p.name.clone(), requires_approval: p.requires_approval }
-            }
+            Resolution::Bound(p) => EgressGate::Bound {
+                profile: p.name.clone(),
+                requires_approval: p.requires_approval,
+                posture: p.posture(),
+            },
             Resolution::ImageMismatch(p) => EgressGate::ImageMismatch { profile: p.name.clone() },
         }
     }
@@ -596,8 +623,44 @@ mod tests {
             nmap("open", "b", "j")
         ])))
         .unwrap();
-        assert_eq!(p.gate("a", "i"), EgressGate::Bound { profile: "gated".into(), requires_approval: true });
-        assert_eq!(p.gate("b", "j"), EgressGate::Bound { profile: "open".into(), requires_approval: false });
+        let posture = |name: &str| p.binding_for(name).unwrap().0.posture();
+        assert_eq!(
+            p.gate("a", "i"),
+            EgressGate::Bound { profile: "gated".into(), requires_approval: true, posture: posture("a") }
+        );
+        assert_eq!(
+            p.gate("b", "j"),
+            EgressGate::Bound { profile: "open".into(), requires_approval: false, posture: posture("b") }
+        );
+        assert_eq!(p.gate("a", "i").posture(), Some(posture("a").as_str()));
+        assert_eq!(p.gate("a", "x").posture(), None);
+        assert_eq!(posture("a").len(), 16);
+        assert_ne!(posture("a"), posture("b"));
+        // The posture is content-derived: equal for two parses, changed by every pod-level field, unaffected by the bindings.
+        let one = |extra: serde_json::Value, tools: serde_json::Value| {
+            let mut prof = json!({"name": "p", "tools": tools});
+            for (k, v) in extra.as_object().unwrap() {
+                prof[k] = v.clone();
+            }
+            EgressProfiles::parse(&file(json!([prof]))).unwrap().profiles[0].posture()
+        };
+        let t1 = json!([{"name": "t", "image": "i"}]);
+        let base = one(json!({}), t1.clone());
+        assert_eq!(base, one(json!({}), t1.clone()));
+        assert_eq!(base, one(json!({}), json!([{"name": "t", "images": ["i", "j"]}, {"name": "u", "image": "k"}])));
+        assert_eq!(base, one(json!({"dns": "restricted", "ping": false}), t1.clone()), "explicit defaults");
+        for changed in [
+            json!({"ping": true}),
+            json!({"dns": "cluster"}),
+            json!({"capabilities": ["NET_RAW"]}),
+            json!({"requires_approval": true}),
+        ] {
+            assert_ne!(base, one(changed.clone(), t1.clone()), "{changed}");
+        }
+        assert_eq!(
+            changed_message("nmap_scan"),
+            "the operator's egress profile for 'nmap_scan' changed while this call was being started; call the tool again"
+        );
         assert_eq!(p.gate("a", "x"), EgressGate::ImageMismatch { profile: "gated".into() });
         assert_eq!(p.gate("zzz", "i"), EgressGate::Unbound);
         assert_eq!(EgressGate::default(), EgressGate::Unbound);

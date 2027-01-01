@@ -44,25 +44,28 @@ pub(crate) fn profile_pod_refusal(
         .then_some((SCOPE_PROFILE_REFUSAL, ScopedRefusal::ProfilePod))
 }
 
-/// The fingerprint a warm row is claimed and started under: the sandbox's own, plus the call's scope claim when the pod's egress depends
-/// on it. Only a `profile` pod does: it starts under the task policy and label of one claim, so a call under a different claim, scoped or
-/// not, finds a fingerprint mismatch, stops the old pod and starts its own, and a scoped call is never served by a pod started under
-/// another claim. A `broker` or `none` pod holds no claim-bound credential (no token is mounted, and each exec carries only its own
-/// command) and its egress ignores the claim, so it keeps the bare fingerprint and is reused across scoped and unscoped calls. An
-/// unscoped call always keeps the bare fingerprint, so rows that exist today still match.
+/// The fingerprint a warm row is claimed and started under: the sandbox's own, plus, for a `profile` pod (`profile_posture` is
+/// `Some`), the operator profile's posture (`Profile::posture`) and the call's scope claim. The posture makes the first claim after a
+/// reload that changed the pod's profile find a mismatch, stop the old pod and start one under the new profile; it is content-derived, so
+/// replicas reading the same file agree. The claim: a profile pod starts under the task policy and label of one claim, so a call under
+/// a different claim, scoped or not, finds a fingerprint mismatch, stops the old pod and starts its own, and a scoped call is never served
+/// by a pod started under another claim. A `broker` or `none` pod holds no claim-bound credential (no token is mounted, and each exec
+/// carries only its own command) and its egress ignores both, so it keeps the bare fingerprint and is reused across scoped and unscoped
+/// calls.
 pub(crate) fn warm_fingerprint(
     entry_fingerprint: String,
     claim: &ScopeClaim,
-    profile_pod: bool,
+    profile_posture: Option<&str>,
 ) -> String {
+    let Some(posture) = profile_posture else { return entry_fingerprint };
     match claim {
-        ScopeClaim::Scoped { root, scope } if profile_pod => {
+        ScopeClaim::Scoped { root, scope } => {
             format!(
-                "{entry_fingerprint}|scope:{root}:{}",
+                "{entry_fingerprint}|egress:{posture}|scope:{root}:{}",
                 crate::jobs::k8s::scope_policy::scope_hash(scope, &[])
             )
         }
-        _ => entry_fingerprint,
+        ScopeClaim::Unscoped => format!("{entry_fingerprint}|egress:{posture}"),
     }
 }
 
@@ -279,5 +282,19 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(production.matches("scope::scope_claim_for(").count(), 1);
+    }
+
+    #[test]
+    fn warm_fingerprint_carries_the_profile_posture_of_a_profile_pod_only() {
+        let scoped = ScopeClaim::Scoped {
+            root: uuid::Uuid::from_u128(7),
+            scope: std::sync::Arc::new(kubeclaw_broker::TargetScope::parse(&serde_json::json!({"targets": [{"host": "a.example.test"}]})).unwrap()),
+        };
+        assert_eq!(warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, None), "fp");
+        assert_eq!(warm_fingerprint("fp".into(), &scoped, None), "fp", "a broker or none pod ignores the claim");
+        assert_eq!(warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, Some("abc")), "fp|egress:abc");
+        let s = warm_fingerprint("fp".into(), &scoped, Some("abc"));
+        assert!(s.starts_with("fp|egress:abc|scope:00000000-0000-0000-0000-000000000007:"), "{s}");
+        assert_ne!(warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, Some("abd")), "fp|egress:abc", "a new posture mismatches");
     }
 }

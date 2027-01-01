@@ -2071,8 +2071,8 @@ mod parallel_eligible_tests {
         // (gate, whether this gate lets an otherwise eligible registry call through)
         vec![
             (EgressGate::Unbound, true),
-            (EgressGate::Bound { profile: "p".into(), requires_approval: false }, true),
-            (EgressGate::Bound { profile: "p".into(), requires_approval: true }, false),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: false, posture: "x".into() }, true),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: true, posture: "x".into() }, false),
             (EgressGate::ImageMismatch { profile: "p".into() }, false),
         ]
     }

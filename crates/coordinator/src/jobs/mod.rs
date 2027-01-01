@@ -171,6 +171,8 @@ pub struct WarmPodSpec {
     /// Whose behalf the pod starts on: a task-scoped warm pod of a scoped run carries the root's task-scope label and runs under its
     /// network policy (docs/specs/2026-12-24-v2-task-target-scope.md); every other pod is `Unscoped`.
     pub scope: kubeclaw_broker::ScopeClaim,
+    /// As `ToolInvocation::egress_admitted`: the gate the call that starts this pod was admitted under; `None` = no comparison.
+    pub egress_admitted: Option<crate::egress::EgressGate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +307,11 @@ pub struct ToolInvocation {
     /// invocation is `Unscoped` (the one place a deserialiser names it, `unscoped_claim`).
     #[serde(skip, default = "unscoped_claim")]
     pub scope: kubeclaw_broker::ScopeClaim,
+    /// The egress gate the turn layer admitted this call under (approval decided on it). The runner resolves the profile again at
+    /// spawn and refuses the call, before anything is created, when the two differ (a reload in between). `None` (a test, an
+    /// invocation not built by the turn layer, a background task resumed after a restart) = no comparison. Never serialized.
+    #[serde(skip)]
+    pub egress_admitted: Option<crate::egress::EgressGate>,
 }
 
 /// The decoder default of `ToolInvocation::scope`: an invocation read from JSON never carries a scope.

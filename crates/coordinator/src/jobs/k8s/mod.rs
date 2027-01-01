@@ -224,7 +224,7 @@ impl JobRunner for K8sJobRunner {
         // The spec's claim decides the pod's egress: a task-scoped warm pod of a scoped run is labelled with the root's task scope and
         // runs under its policy; every other warm pod is unscoped. A refusal (`TargetDenied`, `PolicyFailed`) starts no pod.
         let profiles = self.egress.snapshot();
-        let egress = self.egress_for_scope(&profiles, tool, &spec.scope).await.map_err(EgressRefusal::into_error)?;
+        let egress = self.egress_for_scope(&profiles, tool, &spec.scope, spec.egress_admitted.as_ref()).await.map_err(EgressRefusal::into_error)?;
         let pod = build_warm_pod(
             &self.namespace,
             spec,

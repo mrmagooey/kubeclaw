@@ -127,6 +127,8 @@ pub(crate) enum EgressRefusal {
     TargetDenied,
     /// The task's network policies could not be ensured (an API error, a 403, or a foreign object in the way).
     PolicyFailed,
+    /// The profile gate differs from the one the call was admitted under (a reload in between); carries `egress::changed_message`.
+    Changed(String),
     /// An image mismatch, a missing binding or any other configuration error.
     Other(anyhow::Error),
 }
@@ -137,6 +139,7 @@ impl std::fmt::Display for EgressRefusal {
             Self::GateOff(e) => e.fmt(f),
             Self::TargetDenied => f.write_str("a target of the task's scope is inside the operator's deny ranges or outside its allow-list"),
             Self::PolicyFailed => f.write_str("the task's network policies could not be applied"),
+            Self::Changed(text) => f.write_str(text),
             Self::Other(e) => e.fmt(f),
         }
     }
@@ -159,6 +162,8 @@ pub(super) fn egress_refusal_result(
         _ if tool.sandbox.is_some() => {
             return sandbox_refused(job_name, tool, inv, refusal.into_error(), crate::jobs::SANDBOX_REFUSED)
         }
+        // The key is the tool's own name, so the text is safe to show; nothing was created and a new call resolves afresh.
+        EgressRefusal::Changed(text) => return crate::jobs::JobResult::Error { exit_code: 1, stderr_tail: text.clone() },
         _ => return tool_job_failed(job_name, tool, inv, refusal.into_error()),
     };
     record_scoped_refusal(reason);
@@ -187,6 +192,7 @@ impl EgressRefusal {
     pub(crate) fn into_error(self) -> anyhow::Error {
         match self {
             Self::Other(e) => e,
+            Self::Changed(text) => anyhow::anyhow!(text),
             other => anyhow::Error::new(other),
         }
     }
@@ -198,13 +204,16 @@ impl K8sJobRunner {
     /// no profile, behave as before. A scoped call with a profile is refused when the gate is off; with it on, the targets are checked
     /// against the deny ranges and the allow-list, the task's policies are ensured, and only then is the pod labelled with the task scope. A failure never
     /// downgrades to an unconfined or profile-labelled pod. `profiles` is the one snapshot the caller took for the whole spawn, so a
-    /// reload in the middle of a spawn never mixes two versions of the file.
+    /// reload in the middle of a spawn never mixes two versions of the file. `admitted` is the gate the turn layer admitted the call
+    /// under: when the snapshot's gate differs (a reload between admission and spawn), the call is refused before anything exists.
     pub(super) async fn egress_for_scope<'p>(
         &self,
         profiles: &'p crate::egress::EgressProfiles,
         tool: &ToolManifestRow,
         scope: &kubeclaw_broker::ScopeClaim,
+        admitted: Option<&crate::egress::EgressGate>,
     ) -> Result<EgressChoice<'p>, EgressRefusal> {
+        check_admitted(profiles, tool, admitted)?;
         let Some(profile) = egress_for_unscoped(profiles, tool).map_err(EgressRefusal::Other)? else {
             return Ok(EgressChoice::None);
         };
@@ -231,6 +240,21 @@ impl K8sJobRunner {
         }
         Ok(EgressChoice::Scoped { profile, root: *root })
     }
+}
+
+/// The admission/spawn consistency check: `admitted` (when known) must equal the gate the spawn's snapshot resolves.
+fn check_admitted(
+    profiles: &crate::egress::EgressProfiles,
+    tool: &ToolManifestRow,
+    admitted: Option<&crate::egress::EgressGate>,
+) -> Result<(), EgressRefusal> {
+    let Some(admitted) = admitted else { return Ok(()) };
+    if *admitted == egress_gate_of(profiles, tool) {
+        return Ok(());
+    }
+    let key = egress_key(tool).unwrap_or(&tool.name);
+    tracing::warn!(tool = %key, "egress profile changed between admission and spawn: tool call refused");
+    Err(EgressRefusal::Changed(crate::egress::changed_message(key)))
 }
 
 fn egress_for_unscoped<'p>(
