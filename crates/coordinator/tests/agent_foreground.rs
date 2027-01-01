@@ -14,7 +14,7 @@ use kubeclaw_coordinator::capability::CallResult;
 use kubeclaw_coordinator::fake_sync::Rendezvous;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
-use kubeclaw_coordinator::turn::agent::{self, run_metrics, FINAL_REPORT_LINE, SYSTEM_PREFIX};
+use kubeclaw_coordinator::turn::agent::{self, calls_left_note, run_metrics, FINAL_REPORT_LINE, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
 use kubeclaw_coordinator::turn::{run_turn, TurnContext, TurnDeps, TurnKind};
 use kubeclaw_coordinator::FakeCapability;
@@ -711,6 +711,59 @@ async fn max_iterations_returns_a_final_report() {
     let reqs = w.router.run_requests();
     assert!(reqs[2].tools.is_empty() && reqs[2].messages.last().unwrap().content == json!(FINAL_REPORT_LINE), "the third call is the tool-less final report");
     assert!(!reqs[1].tools.is_empty(), "twin: the working calls had tools");
+}
+
+const NOTE_MARK: &str = "model calls with tools are left";
+const LAST_MARK: &str = "the last model call in this run that can use tools";
+
+#[tokio::test]
+async fn the_last_three_tool_calls_carry_the_calls_left_note() {
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
+        "go",
+        vec![
+            tool_call("r1", "http_get", json!({})),
+            tool_call("r2", "http_get", json!({})),
+            tool_call("r3", "http_get", json!({})),
+            tool_call("r4", "http_get", json!({})),
+            text_turn("FINAL"),
+        ],
+    );
+    let w = world(router, page_jobs(), &["http_get"]).await;
+    sqlx::query("UPDATE agent_profile SET max_iterations = 4 WHERE name = 'general'").execute(&w.pool).await.unwrap();
+    turn(&w).await;
+
+    let row = the_run(&w.pool).await;
+    assert_eq!((row.status.as_str(), row.iterations), ("max_iterations", 4));
+    let reqs = w.router.run_requests();
+    assert_eq!(reqs.len(), 5, "four working calls and the report call");
+    let sys = |i: usize| reqs[i].system.clone().unwrap();
+    for i in 0..5 {
+        assert!(sys(i).starts_with(SYSTEM_PREFIX), "{}", sys(i));
+    }
+    assert!(!sys(0).contains(NOTE_MARK) && !sys(0).contains(LAST_MARK), "the first of four calls has no note: {}", sys(0));
+    for (i, left) in [(1, 3), (2, 2), (3, 1)] {
+        assert!(sys(i).ends_with(&format!("\n\n{}", calls_left_note(left).unwrap())), "call {i}: {}", sys(i));
+        assert!(!reqs[i].tools.is_empty());
+    }
+    assert!(reqs[4].tools.is_empty() && reqs[4].messages.last().unwrap().content == json!(FINAL_REPORT_LINE));
+    assert!(!sys(4).contains(NOTE_MARK) && !sys(4).contains(LAST_MARK), "the report call has no note: {}", sys(4));
+    assert_eq!(sys(4), sys(0), "the report call keeps the base system prompt");
+}
+
+#[tokio::test]
+async fn a_run_that_finishes_early_never_sees_the_note() {
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")])
+        .run("go", vec![tool_call("r1", "http_get", json!({})), text_turn("DONE")]);
+    let w = world(router, page_jobs(), &["http_get"]).await;
+    turn(&w).await;
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "completed");
+    let reqs = w.router.run_requests();
+    assert_eq!(reqs.len(), 2);
+    for r in &reqs {
+        let s = r.system.as_deref().unwrap();
+        assert!(!s.contains(NOTE_MARK) && !s.contains(LAST_MARK), "{s}");
+    }
 }
 
 #[tokio::test]
