@@ -502,7 +502,10 @@ async fn a_decided_approval_is_the_owners_last_approval_and_never_the_delegates(
     let (status, own) = w.get("alice", &format!("/v1/agent-runs/{run}")).await;
     assert_eq!(status, 200, "{own}");
     assert_eq!(
-        (own["last_approval"]["id"].as_str(), own["last_approval"]["outcome"].as_str()),
+        (
+            own["last_approval"]["id"].as_str(),
+            own["last_approval"]["outcome"].as_str()
+        ),
         (Some(approval.to_string().as_str()), Some("denied")),
         "{own}"
     );
@@ -513,6 +516,9 @@ async fn a_decided_approval_is_the_owners_last_approval_and_never_the_delegates(
     assert_eq!(status, 200, "{one}");
     for (what, v) in [("list", &items(&list)[0]), ("get", &one)] {
         assert!(v.get("last_approval").is_none(), "{what}: {v}");
-        assert!(!v.to_string().contains(&approval.to_string()), "{what}: {v}");
+        assert!(
+            !v.to_string().contains(&approval.to_string()),
+            "{what}: {v}"
+        );
     }
 }

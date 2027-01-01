@@ -557,7 +557,11 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
     assert!(job_name.starts_with("kubeclaw-tool-plain-"), "{job_name}");
     assert_eq!(got.body["job_name"], json!(job_name), "{}", got.body);
     // ... and it is the Job the runner was asked to create (named from the invocation it received, not from the row).
-    assert_eq!(w.jobs.job_names_for("plain"), vec![Some(job_name)], "the runner's Job");
+    assert_eq!(
+        w.jobs.job_names_for("plain"),
+        vec![Some(job_name)],
+        "the runner's Job"
+    );
     // No request reached a model, and the tool ran exactly once.
     assert_eq!(*w.llm.requests.lock().unwrap(), 0, "a model was asked");
     let (profile, model, tool_calls): (String, Option<String>, i32) =
