@@ -635,7 +635,7 @@ patches:
 
 What else follows from it:
 
-- **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others. An agent profile's `model` must be this model or one on that list.
+- **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others (`/v1/messages` only; the chat route has its own list). An agent profile's `model` must be this model or one on that list.
 - **Context windows.** `KUBECLAW_CONTEXT_WINDOW_TOKENS` (default 200000) is the window assumed for turns. `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens,...`, empty by default) gives a profile's subagent runs a per-model window; an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`, or malformed, stops startup (`crates/coordinator/src/config.rs`). Both are in the variable reference.
 - **Changing it** takes a coordinator restart. Do not change it while a tool loop is in progress ("Operating thinking" explains the provider-side rejection).
 
@@ -3424,6 +3424,11 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_CHAT_MODELS` (comma list) | none: **required** when the upstream is set |
    | `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
    | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | 4096 |
+
+   **Two allow-lists.** `KUBECLAW_GATEWAY_ALLOWED_MODELS` gates only `/v1/messages` (default: the coordinator's model);
+   `KUBECLAW_GATEWAY_CHAT_MODELS` gates only `/v1/chat/completions` (no default; required with the chat upstream);
+   `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` gates `/v1/embeddings`. A model on one list is not allowed on the other route. At start
+   the coordinator logs each effective list (`gateway /v1/messages allows models [...]`).
 
    `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` must be a positive integer; an invalid value
    (0, negative, empty, non-numeric) aborts coordinator start. It bounds identity
