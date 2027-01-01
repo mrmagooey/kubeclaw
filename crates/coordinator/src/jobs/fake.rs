@@ -321,7 +321,7 @@ pub struct FakeJobRunner {
     /// (tool name, grant) of every `run_with_services` call.
     grants: Mutex<Vec<(String, ServiceGrant)>>,
     /// The operator egress profiles this fake resolves tool calls against (default: none).
-    egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
+    egress: crate::egress::EgressProfilesHandle,
     /// What `sandbox_network_ready` answers (default true; S18).
     sandbox_network_ready: std::sync::atomic::AtomicBool,
     /// `sandbox_network_state` answers `Unknown` (a failed check).
@@ -668,7 +668,7 @@ impl FakeJobRunner {
             run_errors: HashMap::new(),
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
-            egress: Mutex::new(Default::default()),
+            egress: Default::default(),
             sandbox_network_ready: std::sync::atomic::AtomicBool::new(true),
             network_unknown: std::sync::atomic::AtomicBool::new(false),
             rendezvous: HashMap::new(),
@@ -743,7 +743,7 @@ impl FakeJobRunner {
 
     /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
     pub fn set_egress_profiles(&self, p: std::sync::Arc<crate::egress::EgressProfiles>) {
-        *self.egress.lock().unwrap() = p;
+        self.egress.install(p);
     }
 
     /// `(tool name, grant)` of every `run_with_services` call (plain `run` calls are not recorded here).
@@ -899,7 +899,7 @@ impl FakeJobRunner {
 #[async_trait]
 impl JobRunner for FakeJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
-        crate::jobs::k8s::egress_gate_of(&self.egress.lock().unwrap(), tool)
+        crate::jobs::k8s::egress_gate_of(&self.egress.snapshot(), tool)
     }
 
     async fn task_policy_ensure(&self, root: uuid::Uuid, set: &crate::jobs::k8s::scope_policy::PolicySet) -> anyhow::Result<()> {

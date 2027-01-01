@@ -516,7 +516,7 @@ async fn egress_for_scope_with_the_gate_off_still_refuses_with_the_typed_error()
     let (claim, _) = cidr_scope();
     let (client, seen) = api(201);
     let r = egress_runner(client, &profiles_for(&t.name, &t.image));
-    let e = r.egress_for_scope(&t, &claim).await.unwrap_err();
+    let e = r.egress_for_scope(&r.egress_snapshot(), &t, &claim).await.unwrap_err();
     assert!(matches!(e, super::egress::EgressRefusal::GateOff(_)), "{e}");
     assert!(
         seen.lock().unwrap().is_empty(),
@@ -742,7 +742,7 @@ async fn a_hanging_policy_post_is_a_policy_failure() {
     let client = kube::Client::new(svc, "kubeclaw".to_string());
     let r = gated(egress_runner(client, &profiles_for(&t.name, &t.image)));
     let before = refused_count(ScopedRefusal::PolicyFailed);
-    let e = r.egress_for_scope(&t, &claim).await.unwrap_err();
+    let e = r.egress_for_scope(&r.egress_snapshot(), &t, &claim).await.unwrap_err();
     assert!(
         matches!(e, super::egress::EgressRefusal::PolicyFailed),
         "{e}"

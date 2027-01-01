@@ -46,7 +46,7 @@ pub struct Base {
     pub early_health: Option<super::EarlyHealth>,
     pub catalog: Catalog,
     pub keyring: KeyRing,
-    pub egress_profiles: Arc<crate::egress::EgressProfiles>,
+    pub egress_profiles: crate::egress::EgressProfilesHandle,
 }
 
 /// The startup seam of the coordinator library: everything `serve` needs, built with no listener bound.

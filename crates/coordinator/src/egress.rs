@@ -2,10 +2,12 @@
 //! `{name, image}`, to a named profile in a ConfigMap-mounted JSON file. A bound Job gains a label the operator's own
 //! NetworkPolicy selects, and optionally cluster DNS, ICMP echo, `NET_RAW` and a forced approval. KubeClaw never writes
 //! a NetworkPolicy for a profile; the per-task `kc-task-*` policies of a scoped task are separate and gated
-//! (docs/specs/2026-12-24-v2-task-target-scope.md section 6.9). The file is loaded once at startup.
+//! (docs/specs/2026-12-24-v2-task-target-scope.md section 6.9). The file is validated at startup (an invalid file aborts
+//! startup) and reloaded on change by `crate::egress_reload`; every holder shares one `EgressProfilesHandle`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
 use kubeclaw_proto::{validate, SchemaKind};
@@ -249,6 +251,35 @@ impl EgressProfiles {
     }
 }
 
+/// The one shared, swappable copy of the loaded profiles. Every reader takes a `snapshot` per decision, so one decision never
+/// mixes two versions of the file; the reload loop `install`s a new version for every later snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct EgressProfilesHandle(Arc<RwLock<Arc<EgressProfiles>>>);
+
+impl EgressProfilesHandle {
+    /// The profiles in force now. The returned `Arc` stays valid (and unchanged) across a later `install`.
+    pub fn snapshot(&self) -> Arc<EgressProfiles> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces the profiles every later `snapshot` returns.
+    pub fn install(&self, profiles: Arc<EgressProfiles>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = profiles;
+    }
+}
+
+impl From<Arc<EgressProfiles>> for EgressProfilesHandle {
+    fn from(p: Arc<EgressProfiles>) -> Self {
+        Self(Arc::new(RwLock::new(p)))
+    }
+}
+
+impl From<EgressProfiles> for EgressProfilesHandle {
+    fn from(p: EgressProfiles) -> Self {
+        Arc::new(p).into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +462,18 @@ mod tests {
             mismatch_message("a", "gated"),
             "tool 'a' is bound to egress profile 'gated' but its registered image differs from the operator's binding"
         );
+    }
+
+    #[test]
+    fn handle_snapshot_survives_an_install() {
+        let h = EgressProfilesHandle::from(EgressProfiles::parse(&file(json!([nmap("scan", "t", "i1")]))).unwrap());
+        let shared = h.clone();
+        let before = h.snapshot();
+        shared.install(Arc::new(EgressProfiles::parse(&file(json!([nmap("scan", "t", "i2")]))).unwrap()));
+        assert_eq!(before.resolve("t", "i1"), Resolution::Bound(before.binding_for("t").unwrap().0), "an old snapshot is unchanged");
+        let after = h.snapshot();
+        assert_eq!(after.resolve("t", "i2"), Resolution::Bound(after.binding_for("t").unwrap().0), "a clone shares the install");
+        assert!(matches!(after.resolve("t", "i1"), Resolution::ImageMismatch(_)));
+        assert!(EgressProfilesHandle::default().snapshot().is_empty());
     }
 }

@@ -197,13 +197,15 @@ impl K8sJobRunner {
     /// (the tool-call gate refuses first; this is the second lock before anything is created). An unscoped call, and a scoped call with
     /// no profile, behave as before. A scoped call with a profile is refused when the gate is off; with it on, the targets are checked
     /// against the deny ranges and the allow-list, the task's policies are ensured, and only then is the pod labelled with the task scope. A failure never
-    /// downgrades to an unconfined or profile-labelled pod.
-    pub(super) async fn egress_for_scope(
+    /// downgrades to an unconfined or profile-labelled pod. `profiles` is the one snapshot the caller took for the whole spawn, so a
+    /// reload in the middle of a spawn never mixes two versions of the file.
+    pub(super) async fn egress_for_scope<'p>(
         &self,
+        profiles: &'p crate::egress::EgressProfiles,
         tool: &ToolManifestRow,
         scope: &kubeclaw_broker::ScopeClaim,
-    ) -> Result<EgressChoice<'_>, EgressRefusal> {
-        let Some(profile) = self.egress_for_unscoped(tool).map_err(EgressRefusal::Other)? else {
+    ) -> Result<EgressChoice<'p>, EgressRefusal> {
+        let Some(profile) = egress_for_unscoped(profiles, tool).map_err(EgressRefusal::Other)? else {
             return Ok(EgressChoice::None);
         };
         let kubeclaw_broker::ScopeClaim::Scoped { root, scope } = scope else {
@@ -229,22 +231,25 @@ impl K8sJobRunner {
         }
         Ok(EgressChoice::Scoped { profile, root: *root })
     }
+}
 
-    fn egress_for_unscoped(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
-        // A sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
-        // `sandbox:<name>`.
-        let Some(key) = egress_key(tool) else { return Ok(None) };
-        match self.egress.resolve(key, &tool.image) {
-            crate::egress::Resolution::None if tool.sandbox.is_some() => anyhow::bail!(
-                "sandbox '{}' has network: profile but no egress profile binds '{key}'",
-                tool.sandbox.as_ref().map_or("", |s| s.name.as_str())
-            ),
-            crate::egress::Resolution::None => Ok(None),
-            crate::egress::Resolution::Bound(p) => Ok(Some(p)),
-            crate::egress::Resolution::ImageMismatch(p) => {
-                tracing::warn!(tool = %key, profile = %p.name, "egress profile image mismatch at spawn");
-                anyhow::bail!(crate::egress::mismatch_message(key, &p.name))
-            }
+fn egress_for_unscoped<'p>(
+    profiles: &'p crate::egress::EgressProfiles,
+    tool: &ToolManifestRow,
+) -> anyhow::Result<Option<&'p crate::egress::Profile>> {
+    // A sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
+    // `sandbox:<name>`.
+    let Some(key) = egress_key(tool) else { return Ok(None) };
+    match profiles.resolve(key, &tool.image) {
+        crate::egress::Resolution::None if tool.sandbox.is_some() => anyhow::bail!(
+            "sandbox '{}' has network: profile but no egress profile binds '{key}'",
+            tool.sandbox.as_ref().map_or("", |s| s.name.as_str())
+        ),
+        crate::egress::Resolution::None => Ok(None),
+        crate::egress::Resolution::Bound(p) => Ok(Some(p)),
+        crate::egress::Resolution::ImageMismatch(p) => {
+            tracing::warn!(tool = %key, profile = %p.name, "egress profile image mismatch at spawn");
+            anyhow::bail!(crate::egress::mismatch_message(key, &p.name))
         }
     }
 }

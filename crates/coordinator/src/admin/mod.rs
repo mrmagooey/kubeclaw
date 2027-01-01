@@ -252,8 +252,8 @@ pub struct AdminState {
     /// The operator ceiling `put_tool_route` warns `shm_mib` against (`KUBECLAW_TOOL_SHM_MAX_MIB`).
     pub tool_shm_max_mib: u32,
     /// The operator's egress profiles (`KUBECLAW_EGRESS_PROFILES_PATH`); `put_tool_route` warns a bound name
-    /// registered with another image. Empty = no warnings.
-    pub egress_profiles: Arc<crate::egress::EgressProfiles>,
+    /// registered with another image. Empty = no warnings. Reloaded on change: routes take one `snapshot` per request.
+    pub egress_profiles: crate::egress::EgressProfilesHandle,
     /// The coordinator's own model credentials: the `anthropic` catalog entry and the configured gateway upstream ids
     /// (`KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM`, `KUBECLAW_GATEWAY_CHAT_UPSTREAM`). A tool or capability naming one is warned at PUT
     /// (unmetered use). Empty = no warnings.
@@ -362,7 +362,7 @@ impl AdminState {
             conversation_retention_days: 0,
             jobs: None,
             tool_shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
-            egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
+            egress_profiles: Default::default(),
             llm_credential_ids: Arc::from(Vec::<String>::new()),
             kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
@@ -611,8 +611,8 @@ impl AdminState {
     }
 
     /// The loaded profiles file `put_tool_route` warns against.
-    pub fn with_egress_profiles(mut self, profiles: Arc<crate::egress::EgressProfiles>) -> Self {
-        self.egress_profiles = profiles;
+    pub fn with_egress_profiles(mut self, profiles: impl Into<crate::egress::EgressProfilesHandle>) -> Self {
+        self.egress_profiles = profiles.into();
         self
     }
 

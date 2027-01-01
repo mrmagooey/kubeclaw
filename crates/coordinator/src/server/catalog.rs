@@ -9,7 +9,8 @@ use crate::CoordinatorConfig;
 /// What stage 3 produced.
 pub struct CatalogAndKeyring {
     pub catalog: Catalog,
-    pub egress_profiles: std::sync::Arc<crate::egress::EgressProfiles>,
+    /// The profiles `from_env` loaded, in the handle every holder shares and the reload loop installs into.
+    pub egress_profiles: crate::egress::EgressProfilesHandle,
     pub keyring: KeyRing,
 }
 
@@ -110,11 +111,11 @@ pub async fn load_catalog_and_keyring(
         }
     }
     // docs/specs/2026-10-26-v2-egress-profiles.md: the file was loaded (and validated) by `from_env`.
-    let egress_profiles = config.egress_profiles.clone();
-    for w in egress_profiles.digest_warnings() {
+    let egress_profiles = crate::egress::EgressProfilesHandle::from(config.egress_profiles.clone());
+    for w in config.egress_profiles.digest_warnings() {
         tracing::warn!("{w}");
     }
-    for line in egress_profiles.summary_lines() {
+    for line in config.egress_profiles.summary_lines() {
         tracing::info!("{line}");
     }
     // A service named like a static catalog id would make a manifest's `credentials: [x]` ambiguous (spec section 3), and a catalog

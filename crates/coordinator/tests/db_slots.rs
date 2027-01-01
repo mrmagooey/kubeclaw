@@ -437,7 +437,7 @@ async fn build_components_creates_the_bus_before_the_turn_control() {
             early_health: None,
             catalog: Catalog::default(),
             keyring: KeyRing::generate("k1"),
-            egress_profiles: Arc::new(kubeclaw_coordinator::egress::EgressProfiles::default()),
+            egress_profiles: Default::default(),
         },
         Externals {
             jobs: Arc::new(kubeclaw_coordinator::jobs::FakeJobRunner::new(

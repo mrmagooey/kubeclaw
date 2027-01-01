@@ -77,8 +77,8 @@ pub struct K8sJobRunner {
     tool_output_max_bytes: usize,
     /// `KUBECLAW_BROKER_PROXY_URL`'s `host:port`; `None` = no proxy injection.
     broker_proxy: Option<String>,
-    /// The operator's profiles; empty = no profile applies to any tool.
-    egress: std::sync::Arc<crate::egress::EgressProfiles>,
+    /// The operator's profiles (reloaded on change); empty = no profile applies to any tool.
+    egress: crate::egress::EgressProfilesHandle,
     /// The cached existence check of the base `kubeclaw-sandbox-deny` NetworkPolicy.
     sandbox_ready: ReadyCache,
     /// The `create pods/exec` probe's answer; see `AccessProbe`.
@@ -113,7 +113,7 @@ impl K8sJobRunner {
             shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             tool_output_max_bytes: crate::config::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
             broker_proxy: None,
-            egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
+            egress: crate::egress::EgressProfilesHandle::default(),
             sandbox_ready: ReadyCache::default(),
             warm_probe: Default::default(),
             volume_probe: Default::default(),
@@ -177,10 +177,16 @@ impl K8sJobRunner {
         self
     }
 
-    /// The loaded `KUBECLAW_EGRESS_PROFILES_PATH` file; `main` passes the one `Arc` it logged.
-    pub fn with_egress_profiles(mut self, profiles: std::sync::Arc<crate::egress::EgressProfiles>) -> Self {
-        self.egress = profiles;
+    /// The loaded `KUBECLAW_EGRESS_PROFILES_PATH` file; `main` passes the one handle the reload loop installs into.
+    pub fn with_egress_profiles(mut self, profiles: impl Into<crate::egress::EgressProfilesHandle>) -> Self {
+        self.egress = profiles.into();
         self
+    }
+
+    /// The profiles in force now (tests compare the spawn path against a given snapshot).
+    #[cfg(test)]
+    pub(crate) fn egress_snapshot(&self) -> std::sync::Arc<crate::egress::EgressProfiles> {
+        self.egress.snapshot()
     }
 
     /// The operator ceiling `KUBECLAW_TOOL_SCRATCH_MAX_MIB`; `main` passes `config.background.scratch_max_mib`.
@@ -205,7 +211,7 @@ impl K8sJobRunner {
 #[async_trait]
 impl JobRunner for K8sJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
-        egress_gate_of(&self.egress, tool)
+        egress_gate_of(&self.egress.snapshot(), tool)
     }
 
     async fn warm_start(&self, spec: &crate::jobs::WarmPodSpec) -> anyhow::Result<()> {
@@ -217,7 +223,8 @@ impl JobRunner for K8sJobRunner {
         }
         // The spec's claim decides the pod's egress: a task-scoped warm pod of a scoped run is labelled with the root's task scope and
         // runs under its policy; every other warm pod is unscoped. A refusal (`TargetDenied`, `PolicyFailed`) starts no pod.
-        let egress = self.egress_for_scope(tool, &spec.scope).await.map_err(EgressRefusal::into_error)?;
+        let profiles = self.egress.snapshot();
+        let egress = self.egress_for_scope(&profiles, tool, &spec.scope).await.map_err(EgressRefusal::into_error)?;
         let pod = build_warm_pod(
             &self.namespace,
             spec,

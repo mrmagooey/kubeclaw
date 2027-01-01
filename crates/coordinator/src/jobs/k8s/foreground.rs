@@ -177,7 +177,8 @@ impl K8sJobRunner {
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
         // Ensures the task's network policies before any Secret or Job exists; a refusal here starts nothing.
-        let egress = match self.egress_for_scope(tool, &inv.scope).await {
+        let profiles = self.egress.snapshot();
+        let egress = match self.egress_for_scope(&profiles, tool, &inv.scope).await {
             Ok(c) => c,
             Err(r) => return Ok(egress_refusal_result(&job_name_for_log, tool, inv, r)),
         };
