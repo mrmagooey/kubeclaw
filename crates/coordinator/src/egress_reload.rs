@@ -405,18 +405,32 @@ mod tests {
             .await
             .expect("condition never held");
         };
-        wait(Box::new(move || loop_metric("kubeclaw_loop_passes_total", ",result=\"failed\"") > failed)).await;
-        assert!(bound(&h, "img:1"), "a refused file keeps the last valid profiles");
+        wait(Box::new(move || {
+            loop_metric("kubeclaw_loop_passes_total", ",result=\"failed\"") > failed
+        }))
+        .await;
+        assert!(
+            bound(&h, "img:1"),
+            "a refused file keeps the last valid profiles"
+        );
         std::fs::write(&path, v("img:2")).unwrap();
         let h2 = h.clone();
         wait(Box::new(move || bound(&h2, "img:2"))).await;
-        wait(Box::new(move || loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"") > ok)).await;
+        wait(Box::new(move || {
+            loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"") > ok
+        }))
+        .await;
         assert_eq!(loop_metric("kubeclaw_loop_running", ""), 1);
         trigger.fire();
-        tokio::time::timeout(Duration::from_secs(10), join).await.expect("the loop ends on shutdown").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("the loop ends on shutdown")
+            .unwrap();
         assert_eq!(loop_metric("kubeclaw_loop_running", ""), 0);
         assert!(
-            !crate::supervise::LoopHealth::global().ended().contains(&"egress_profiles_reload"),
+            !crate::supervise::LoopHealth::global()
+                .ended()
+                .contains(&"egress_profiles_reload"),
             "a shutdown is a normal end, not a crash"
         );
     }

@@ -408,7 +408,9 @@ async fn the_wiring_shares_the_stage_egress_profiles_handle() {
         Base {
             params: server_world::params(cfg),
             pool: pool.clone(),
-            readiness: kubeclaw_coordinator::readiness::Readiness::new(kubeclaw_coordinator::readiness::CHECK_INTERVAL),
+            readiness: kubeclaw_coordinator::readiness::Readiness::new(
+                kubeclaw_coordinator::readiness::CHECK_INTERVAL,
+            ),
             singleton: None,
             replica: None,
             early_health: None,
@@ -417,7 +419,9 @@ async fn the_wiring_shares_the_stage_egress_profiles_handle() {
             egress_profiles: handle.clone(),
         },
         Externals {
-            jobs: Arc::new(kubeclaw_coordinator::jobs::FakeJobRunner::new(Default::default())),
+            jobs: Arc::new(kubeclaw_coordinator::jobs::FakeJobRunner::new(
+                Default::default(),
+            )),
             token_reviewer: trusting(),
             llm: Arc::new(kubeclaw_coordinator::llm::FakeLlm::scripted(vec![])),
         },
@@ -426,12 +430,16 @@ async fn the_wiring_shares_the_stage_egress_profiles_handle() {
     .unwrap();
     let installed = Arc::new(
         kubeclaw_coordinator::egress::EgressProfiles::parse(
-            &json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": "i"}]}]}).to_string(),
+            &json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": "i"}]}]})
+                .to_string(),
         )
         .unwrap(),
     );
     handle.install(installed.clone());
-    assert!(Arc::ptr_eq(&wiring.admin_state.egress_profiles.snapshot(), &installed), "one shared handle");
+    assert!(
+        Arc::ptr_eq(&wiring.admin_state.egress_profiles.snapshot(), &installed),
+        "one shared handle"
+    );
 }
 
 #[tokio::test]
