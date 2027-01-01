@@ -2937,6 +2937,63 @@ async fn a_put_of_a_bound_name_with_another_image_warns_and_is_stored() {
     assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
 }
 
+/// A binding listing several images (a rollout overlap) warns only for an image outside the list; the profiles are read per request, so
+/// a reloaded file changes the next PUT's warning without a restart.
+#[tokio::test]
+async fn an_images_binding_warns_only_for_an_unlisted_image_and_a_reload_applies_to_the_next_put() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let old = format!("ghcr.io/kubeclaw/old@sha256:{REAL_DIGEST}");
+    let bound_image = format!("ghcr.io/kubeclaw/nmap_scan@sha256:{REAL_DIGEST}");
+    let parse = |images: &[&str]| {
+        kubeclaw_coordinator::egress::EgressProfiles::parse(
+            &serde_json::json!({"profiles": [{"name": "scan", "tools": [{"name": "nmap_scan", "images": images}]}]}).to_string(),
+        )
+        .unwrap()
+    };
+    let handle = kubeclaw_coordinator::egress::EgressProfilesHandle::from(parse(&[&old, &bound_image]));
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool.clone(),
+            Arc::new(catalog_with(&[])),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
+        )
+        .with_egress_profiles(handle.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, admin_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/nmap_scan");
+    // The second listed image: no warning.
+    let (s, text) = put_json(&client, url.clone(), &token, &tool_json("nmap_scan", &[])).await;
+    assert_eq!(s, 201, "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
+    // An image outside the list: one warning naming every listed image.
+    let mut other = tool_json("nmap_scan", &[]);
+    other["image"] = serde_json::json!(format!("ghcr.io/kubeclaw/other@sha256:{REAL_DIGEST}"));
+    let (s, text) = put_json(&client, url.clone(), &token, &other).await;
+    assert_eq!(s, 200, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let w = put["warnings"][0].as_str().expect("a warning");
+    assert!(w.contains(&format!("with images '{old}', '{bound_image}'; this")), "{w}");
+    assert!(w.contains("a running coordinator picks it up within about a minute"), "{w}");
+    // The operator's file drops the registered image (a reload installs it): the next PUT of that image warns.
+    handle.install(Arc::new(parse(&[&old])));
+    let (s, text) = put_json(&client, url, &token, &tool_json("nmap_scan", &[])).await;
+    assert_eq!(s, 200, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(put["warnings"][0].as_str().expect("a warning").contains(&format!("with image '{old}'; this")), "{text}");
+}
+
 #[tokio::test]
 async fn a_none_to_attested_put_narrows_audits_and_warns() {
     let (pool, _c) = test_pool().await;

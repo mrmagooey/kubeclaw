@@ -796,11 +796,12 @@ pub fn shm_warnings(shm_mib: Option<u32>, resources: &serde_json::Value, ceiling
 /// image, is stored as submitted and warned: calls would fail the P9 image check. The bound image equal = no warning.
 pub fn egress_profile_warnings(tool: &str, image: &str, profiles: &crate::egress::EgressProfiles) -> Vec<String> {
     match profiles.binding_for(tool) {
-        Some((p, b)) if b.image != image => vec![format!(
-            "tool '{tool}' is bound to egress profile '{}' with image '{}'; this registration's image differs, so \
+        Some((p, b)) if !b.binds(image) => vec![format!(
+            "tool '{tool}' is bound to egress profile '{}' with {}; this registration's image differs, so \
              calls fail with an image-mismatch error until the registration matches the operator's binding (or the \
-             operator updates the profile and restarts the coordinator)",
-            p.name, b.image
+             operator updates the profiles file; a running coordinator picks it up within about a minute)",
+            p.name,
+            b.describe()
         )],
         _ => Vec::new(),
     }
@@ -3702,10 +3703,19 @@ mod tests {
             vec![
                 "tool 'nmap_scan' is bound to egress profile 'scan' with image 'reg/nmap@sha256:aa'; this \
                  registration's image differs, so calls fail with an image-mismatch error until the registration \
-                 matches the operator's binding (or the operator updates the profile and restarts the coordinator)"
+                 matches the operator's binding (or the operator updates the profiles file; a running coordinator picks it \
+                 up within about a minute)"
                     .to_string()
             ]
         );
+        let rollout = crate::egress::EgressProfiles::parse(
+            r#"{"profiles":[{"name":"scan","tools":[{"name":"nmap_scan","images":["reg/nmap@sha256:aa","reg/nmap@sha256:bb"]}]}]}"#,
+        )
+        .unwrap();
+        assert!(egress_profile_warnings("nmap_scan", "reg/nmap@sha256:bb", &rollout).is_empty(), "any listed image");
+        let w = egress_profile_warnings("nmap_scan", "reg/nmap@sha256:cc", &rollout);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("with images 'reg/nmap@sha256:aa', 'reg/nmap@sha256:bb'; this"), "{}", w[0]);
     }
 
     #[test]

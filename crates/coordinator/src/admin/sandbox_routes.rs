@@ -517,12 +517,14 @@ pub fn sandbox_warnings(
         out.push(format!("network is profile but no egress profile binds {binding}; calls will be refused until one does"));
     }
     if let (true, Some((p, b))) = (m.network == "profile", profiles.binding_for(&binding)) {
-        if b.image != m.image {
+        if !b.binds(&m.image) {
             out.push(format!(
-                "sandbox '{}' is bound to egress profile '{}' with image '{}'; this registration's image differs, so calls fail with an \
-                 image-mismatch error until the registration matches the operator's binding (or the operator updates the profile and \
-                 restarts the coordinator)",
-                m.name, p.name, b.image
+                "sandbox '{}' is bound to egress profile '{}' with {}; this registration's image differs, so calls fail with an \
+                 image-mismatch error until the registration matches the operator's binding (or the operator updates the profiles \
+                 file; a running coordinator picks it up within about a minute)",
+                m.name,
+                p.name,
+                b.describe()
             ));
         }
     }

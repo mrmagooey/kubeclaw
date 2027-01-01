@@ -1,5 +1,5 @@
 //! Operator egress profiles (docs/specs/2026-10-26-v2-egress-profiles.md): the operator binds tool images, by exact
-//! `{name, image}`, to a named profile in a ConfigMap-mounted JSON file. A bound Job gains a label the operator's own
+//! `{name, image}` (or `{name, images}` to overlap a rollout), to a named profile in a ConfigMap-mounted JSON file. A bound Job gains a label the operator's own
 //! NetworkPolicy selects, and optionally cluster DNS, ICMP echo, `NET_RAW` and a forced approval. KubeClaw never writes
 //! a NetworkPolicy for a profile; the per-task `kc-task-*` policies of a scoped task are separate and gated
 //! (docs/specs/2026-12-24-v2-task-target-scope.md section 6.9). The file is validated at startup (an invalid file aborts
@@ -47,12 +47,44 @@ impl Capability {
     }
 }
 
-/// One `{name, image}` binding: the registered manifest's `name` AND its exact `image` string.
+/// One binding: the registered manifest's `name` AND one of the exact image strings. The file writes either `{name, image}` or
+/// `{name, images: [..]}` (1 to 8 unique entries, so old and new image overlap during a rollout); both become `images`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawBinding")]
 pub struct Binding {
     pub name: String,
-    pub image: String,
+    pub images: Vec<String>,
+}
+
+impl Binding {
+    /// True when `image` is exactly one of the listed images.
+    pub fn binds(&self, image: &str) -> bool {
+        self.images.iter().any(|i| i == image)
+    }
+
+    /// `image 'i'` or `images 'a', 'b'`, for operator-facing messages.
+    pub fn describe(&self) -> String {
+        match self.images.as_slice() {
+            [one] => format!("image '{one}'"),
+            many => format!("images '{}'", many.join("', '")),
+        }
+    }
+}
+
+/// The file's form of a binding. The schema allows exactly one of the two keys (`parse` names "both" itself).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBinding {
+    name: String,
+    image: Option<String>,
+    images: Option<Vec<String>>,
+}
+
+impl From<RawBinding> for Binding {
+    fn from(raw: RawBinding) -> Self {
+        let images = raw.image.into_iter().chain(raw.images.unwrap_or_default()).collect();
+        Binding { name: raw.name, images }
+    }
 }
 
 /// One named profile. Defaults: `dns` restricted, no capabilities, no ping, no forced approval.
@@ -123,6 +155,65 @@ pub fn spawn_line(profile: &str, tool: &str, image: &str, job: &str) -> String {
     format!("egress_profile={profile} tool={tool} image={image} job={job}")
 }
 
+/// A binding with both `image` and `images`: the schema's own message for that is a generic "does not satisfy the schema".
+fn check_image_keys(value: &serde_json::Value) -> anyhow::Result<()> {
+    let profiles = value.get("profiles").and_then(|p| p.as_array()).into_iter().flatten();
+    for p in profiles {
+        for b in p.get("tools").and_then(|t| t.as_array()).into_iter().flatten() {
+            if b.get("image").is_some() && b.get("images").is_some() {
+                let name = |v: &serde_json::Value| v.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                anyhow::bail!(
+                    "egress profile '{}' binding for tool '{}' sets both image and images; use one",
+                    name(p),
+                    name(b)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cross-profile rules: a profile name once; a tool name in one binding of one profile.
+fn check_bindings(profiles: &[Profile]) -> anyhow::Result<()> {
+    let mut names = BTreeSet::new();
+    // tool name -> (profile, binding) of its first binding.
+    let mut bound: BTreeMap<&str, (&str, &Binding)> = BTreeMap::new();
+    for p in profiles {
+        if !names.insert(p.name.as_str()) {
+            anyhow::bail!("egress profile name '{}' is listed twice", p.name);
+        }
+        for b in &p.tools {
+            let Some((other, first)) = bound.insert(b.name.as_str(), (p.name.as_str(), b)) else { continue };
+            if other != p.name {
+                anyhow::bail!(
+                    "tool '{}' is bound by two egress profiles ('{other}' with {} and '{}' with {})",
+                    b.name,
+                    first.describe(),
+                    p.name,
+                    b.describe()
+                );
+            }
+            match (first.images.as_slice(), b.images.as_slice()) {
+                ([i], [j]) if i == j => {
+                    anyhow::bail!("egress profile '{}' lists the binding {{name: '{}', image: '{i}'}} twice", p.name, b.name)
+                }
+                ([i], [j]) => anyhow::bail!(
+                    "egress profile '{}' binds tool '{}' to two images ('{i}' and '{j}'); list both in one binding's images \
+                     to overlap a rollout",
+                    p.name,
+                    b.name
+                ),
+                _ => anyhow::bail!(
+                    "egress profile '{}' binds tool '{}' in two bindings; list every image in one binding's images",
+                    p.name,
+                    b.name
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The loaded, validated file. `Default` is "no profiles" (the variable unset).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EgressProfiles {
@@ -135,44 +226,11 @@ impl EgressProfiles {
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let value: serde_json::Value =
             serde_json::from_str(raw).context("the egress profiles file is not valid JSON")?;
+        check_image_keys(&value)?;
         validate(SchemaKind::EgressProfiles, &value)
             .map_err(|e| anyhow::anyhow!("egress profiles file failed validation: {e}"))?;
         let file: File = serde_json::from_value(value).context("egress profiles file failed validation")?;
-        let mut names = BTreeSet::new();
-        // tool name -> (profile, image) of its first binding.
-        let mut bound: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-        for p in &file.profiles {
-            if !names.insert(p.name.as_str()) {
-                anyhow::bail!("egress profile name '{}' is listed twice", p.name);
-            }
-            for b in &p.tools {
-                if let Some((other, image)) = bound.insert(b.name.as_str(), (p.name.as_str(), b.image.as_str())) {
-                    if other != p.name {
-                        anyhow::bail!(
-                            "tool '{}' is bound by two egress profiles ('{other}' with image '{image}' and '{}' with \
-                             image '{}')",
-                            b.name,
-                            p.name,
-                            b.image
-                        );
-                    }
-                    if image == b.image {
-                        anyhow::bail!(
-                            "egress profile '{}' lists the binding {{name: '{}', image: '{}'}} twice",
-                            p.name,
-                            b.name,
-                            b.image
-                        );
-                    }
-                    anyhow::bail!(
-                        "egress profile '{}' binds tool '{}' to two images ('{image}' and '{}')",
-                        p.name,
-                        b.name,
-                        b.image
-                    );
-                }
-            }
-        }
+        check_bindings(&file.profiles)?;
         Ok(EgressProfiles { profiles: file.profiles })
     }
 
@@ -203,7 +261,7 @@ impl EgressProfiles {
     pub fn resolve(&self, name: &str, image: &str) -> Resolution<'_> {
         match self.binding_for(name) {
             None => Resolution::None,
-            Some((p, b)) if b.image == image => Resolution::Bound(p),
+            Some((p, b)) if b.binds(image) => Resolution::Bound(p),
             Some((p, _)) => Resolution::ImageMismatch(p),
         }
     }
@@ -219,17 +277,34 @@ impl EgressProfiles {
         }
     }
 
-    /// One WARN text per binding whose image has no `@sha256:` digest, in file order.
+    /// One WARN text per bound image that has no `@sha256:` digest, in file order.
     pub fn digest_warnings(&self) -> Vec<String> {
         self.profiles
             .iter()
+            .flat_map(|p| p.tools.iter().flat_map(move |b| b.images.iter().map(move |i| (p, b, i))))
+            .filter(|(_, _, i)| !digest_pinned(i))
+            .map(|(p, b, i)| {
+                format!(
+                    "egress profile '{}' binds tool '{}' to image '{i}' which is not digest-pinned (no @sha256:): a \
+                     mutable tag can be repointed, and the binding then follows the new image",
+                    p.name, b.name
+                )
+            })
+            .collect()
+    }
+
+    /// One INFO text per binding that lists more than one image: a reminder that every listed image gets the profile.
+    pub fn multi_image_lines(&self) -> Vec<String> {
+        self.profiles
+            .iter()
             .flat_map(|p| p.tools.iter().map(move |b| (p, b)))
-            .filter(|(_, b)| !digest_pinned(&b.image))
+            .filter(|(_, b)| b.images.len() > 1)
             .map(|(p, b)| {
                 format!(
-                    "egress profile '{}' binds tool '{}' to image '{}' which is not digest-pinned (no @sha256:): a \
-                     mutable tag can be repointed, and the binding then follows the new image",
-                    p.name, b.name, b.image
+                    "egress profile '{}' binds tool '{}' to {} images; remove the old one once the rollout is done",
+                    p.name,
+                    b.name,
+                    b.images.len()
                 )
             })
             .collect()
@@ -240,7 +315,7 @@ impl EgressProfiles {
         self.profiles
             .iter()
             .map(|p| {
-                let tools: Vec<String> = p.tools.iter().map(|b| format!("{}={}", b.name, b.image)).collect();
+                let tools: Vec<String> = p.tools.iter().map(|b| format!("{}={}", b.name, b.images.join("|"))).collect();
                 let caps: Vec<&str> = p.capabilities.iter().map(|c| c.as_str()).collect();
                 format!(
                     "egress profile name={} tools=[{}] dns={} capabilities=[{}] ping={} requires_approval={}",
@@ -256,12 +331,12 @@ impl EgressProfiles {
     }
 }
 
-/// Logs a loaded or reloaded file: one WARN per unpinned image, then one INFO per profile.
+/// Logs a loaded or reloaded file: one WARN per unpinned image, one INFO per profile, one INFO per binding of several images.
 pub fn log_loaded(profiles: &EgressProfiles) {
     for w in profiles.digest_warnings() {
         tracing::warn!("{w}");
     }
-    for line in profiles.summary_lines() {
+    for line in profiles.summary_lines().into_iter().chain(profiles.multi_image_lines()) {
         tracing::info!("{line}");
     }
 }
@@ -315,7 +390,7 @@ mod tests {
         let p = EgressProfiles::parse(&file(json!([nmap("scan", "nmap_scan", DIGEST)]))).unwrap();
         let (profile, binding) = p.binding_for("nmap_scan").expect("bound");
         assert_eq!(profile.name, "scan");
-        assert_eq!(binding.image, DIGEST);
+        assert_eq!(binding.images, vec![DIGEST.to_string()], "a single image is a one-entry list");
         assert_eq!(profile.dns, DnsMode::Restricted, "dns defaults to restricted");
         assert!(profile.capabilities.is_empty() && !profile.ping && !profile.requires_approval && !profile.net_raw());
         let full = EgressProfiles::parse(&file(json!([{
@@ -362,7 +437,21 @@ mod tests {
             (file(json!([nmap("p", "t", "i"), nmap("q", "t", "i")])),
              "tool 't' is bound by two egress profiles ('p' with image 'i' and 'q' with image 'i')"),
             (file(two_tools("i", "i")), "lists the binding {name: 't', image: 'i'} twice"),
-            (file(two_tools("i", "j")), "binds tool 't' to two images ('i' and 'j')"),
+            (file(two_tools("i", "j")), "binds tool 't' to two images ('i' and 'j'); list both in one binding's images"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "image": "i", "images": ["j"]}]}])),
+             "egress profile 'p' binding for tool 't' sets both image and images; use one"),
+            (file(json!([{"name": "p", "tools": [{"name": "t"}]}])), "is not valid under any of the allowed shapes"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "images": []}]}])), "has fewer than 1 items"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "images": (0..9).map(|n| format!("i{n}")).collect::<Vec<_>>()}]}])),
+             "has more than 8 items"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "images": ["i", "i"]}]}])), "has duplicate items"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "images": ["has space"]}]}])), "does not match the pattern"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "images": [3]}]}])), "is not of type"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "images": ["i", "j"]}]},
+                         {"name": "q", "tools": [{"name": "t", "images": ["k"]}]}])),
+             "tool 't' is bound by two egress profiles ('p' with images 'i', 'j' and 'q' with image 'k')"),
+            (file(json!([{"name": "p", "tools": [{"name": "t", "images": ["i", "j"]}, {"name": "t", "image": "k"}]}])),
+             "egress profile 'p' binds tool 't' in two bindings; list every image in one binding's images"),
         ];
         for (raw, needle) in cases {
             let err = EgressProfiles::parse(&raw).expect_err(&raw).to_string();
@@ -370,6 +459,37 @@ mod tests {
         }
         // Control: dropping the duplicate makes the same shape valid.
         assert!(EgressProfiles::parse(&file(json!([nmap("p", "t", "i"), nmap("q", "u", "i")]))).is_ok());
+    }
+
+    #[test]
+    fn parse_accepts_images_and_resolves_every_listed_image() {
+        let p = EgressProfiles::parse(&file(json!([
+            {"name": "roll", "tools": [{"name": "t", "images": ["img:a", "img:b"]}]},
+            nmap("one", "u", "img:u")
+        ])))
+        .unwrap();
+        let (profile, binding) = p.binding_for("t").unwrap();
+        assert_eq!(binding.images, vec!["img:a".to_string(), "img:b".to_string()]);
+        assert_eq!(p.resolve("t", "img:a"), Resolution::Bound(profile));
+        assert_eq!(p.resolve("t", "img:b"), Resolution::Bound(profile));
+        assert_eq!(p.resolve("t", "img:c"), Resolution::ImageMismatch(profile));
+        assert_eq!(p.resolve("t", "img:u"), Resolution::ImageMismatch(profile), "another binding's image binds nothing");
+        assert_eq!(p.binding_for("u").unwrap().1.images, vec!["img:u".to_string()]);
+        assert!(binding.binds("img:b") && !binding.binds("img:") && !binding.binds("img:a "));
+        assert_eq!(binding.describe(), "images 'img:a', 'img:b'");
+        assert_eq!(p.binding_for("u").unwrap().1.describe(), "image 'img:u'");
+        assert_eq!(
+            p.multi_image_lines(),
+            vec!["egress profile 'roll' binds tool 't' to 2 images; remove the old one once the rollout is done".to_string()]
+        );
+        // The same binding written with `image` or a one-entry `images` is the same profile.
+        assert_eq!(
+            EgressProfiles::parse(&file(json!([nmap("one", "u", "img:u")]))).unwrap(),
+            EgressProfiles::parse(&file(json!([{"name": "one", "tools": [{"name": "u", "images": ["img:u"]}]}]))).unwrap()
+        );
+        // Eight images is the most.
+        let eight: Vec<String> = (0..8).map(|n| format!("i{n}")).collect();
+        assert!(EgressProfiles::parse(&file(json!([{"name": "p", "tools": [{"name": "t", "images": eight}]}]))).is_ok());
     }
 
     #[test]
@@ -392,7 +512,8 @@ mod tests {
         let p = EgressProfiles::parse(&file(json!([
             nmap("pinned", "a", DIGEST),
             nmap("tagged", "b", "ghcr.io/x/nmap:7.95"),
-            {"name": "mixed", "tools": [{"name": "c", "image": DIGEST}, {"name": "d", "image": "tool:e2e"}]}
+            {"name": "mixed", "tools": [{"name": "c", "image": DIGEST}, {"name": "d", "image": "tool:e2e"}]},
+            {"name": "roll", "tools": [{"name": "e", "images": [DIGEST, "tool:next"]}]}
         ])))
         .unwrap();
         assert_eq!(
@@ -402,6 +523,9 @@ mod tests {
                  (no @sha256:): a mutable tag can be repointed, and the binding then follows the new image"
                     .to_string(),
                 "egress profile 'mixed' binds tool 'd' to image 'tool:e2e' which is not digest-pinned \
+                 (no @sha256:): a mutable tag can be repointed, and the binding then follows the new image"
+                    .to_string(),
+                "egress profile 'roll' binds tool 'e' to image 'tool:next' which is not digest-pinned \
                  (no @sha256:): a mutable tag can be repointed, and the binding then follows the new image"
                     .to_string(),
             ]
@@ -419,7 +543,8 @@ mod tests {
         let p = EgressProfiles::parse(&file(json!([
             {"name": "raw", "tools": [{"name": "nmap_raw", "image": "i1"}, {"name": "nmap_udp", "image": "i2"}],
              "dns": "cluster", "capabilities": ["NET_RAW"], "ping": true, "requires_approval": true},
-            nmap("plain", "t", "i3")
+            nmap("plain", "t", "i3"),
+            {"name": "roll", "tools": [{"name": "r", "images": ["i4", "i5"]}]}
         ])))
         .unwrap();
         assert_eq!(
@@ -429,6 +554,9 @@ mod tests {
                  ping=true requires_approval=true"
                     .to_string(),
                 "egress profile name=plain tools=[t=i3] dns=restricted capabilities=[] ping=false \
+                 requires_approval=false"
+                    .to_string(),
+                "egress profile name=roll tools=[r=i4|i5] dns=restricted capabilities=[] ping=false \
                  requires_approval=false"
                     .to_string(),
             ]

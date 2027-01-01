@@ -2530,6 +2530,9 @@ fn accepts_egress_profiles_in_each_documented_shape() {
             "name": "a", "tools": [{"name": "t1", "image": "i1"}, {"name": "t2", "image": "i2"}],
             "dns": "restricted", "capabilities": []
         })),
+        profile_file(json!({"name": "roll", "tools": [{"name": "t1", "images": ["i1@sha256:aa", "i1@sha256:bb"]}]})),
+        profile_file(json!({"name": "one", "tools": [{"name": "t1", "images": ["i1"]}, {"name": "t2", "image": "i2"}]})),
+        profile_file(json!({"name": "max", "tools": [{"name": "t1", "images": (0..8).map(|n| format!("i{n}")).collect::<Vec<_>>()}]})),
     ] {
         assert!(validate(SchemaKind::EgressProfiles, &file).is_ok(), "{file}");
     }
@@ -2568,6 +2571,14 @@ fn rejects_egress_profiles_with_a_bad_member_or_a_foreign_field() {
         with("ping", json!("yes")),
         with("requires_approval", json!(1)),
         with("hostNetwork", json!(true)),                                 // additionalProperties: false
+
+        with("tools", json!([{"name": "t", "images": []}])),              // images: at least one
+        with("tools", json!([{"name": "t", "images": ["i", "i"]}])),      // images: unique
+        with("tools", json!([{"name": "t", "image": "i", "images": ["j"]}])), // exactly one of image and images
+        with("tools", json!([{"name": "t", "images": (0..9).map(|n| format!("i{n}")).collect::<Vec<_>>()}])), // at most 8
+        with("tools", json!([{"name": "t", "images": [3]}])),             // strings only
+        with("tools", json!([{"name": "t", "images": ["has space"]}])),
+        with("tools", json!([{"name": "t", "images": "i"}])),             // a list, not a string
     ];
     let mut no_name = minimal_profile();
     no_name.as_object_mut().unwrap().remove("name");
