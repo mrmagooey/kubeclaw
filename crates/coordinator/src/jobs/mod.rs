@@ -309,7 +309,7 @@ pub struct ToolInvocation {
     pub scope: kubeclaw_broker::ScopeClaim,
     /// The egress gate the turn layer admitted this call under (approval decided on it). The runner resolves the profile again at
     /// spawn and refuses the call, before anything is created, when the two differ (a reload in between). `None` (a test, an
-    /// invocation not built by the turn layer, a background task resumed after a restart) = no comparison. Never serialized.
+    /// invocation not built by the turn layer) = no comparison. Never serialized.
     #[serde(skip)]
     pub egress_admitted: Option<crate::egress::EgressGate>,
 }

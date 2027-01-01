@@ -1947,26 +1947,25 @@ enum AdmitStop {
     Parked,
 }
 
-/// What `admit_tool_call` hands to dispatch: the tool, the arguments to dispatch with (the model's, or the one guard's rewrite of
-/// them) and the guard that rewrote them, if any.
 /// What admission decided that dispatch holds the call to.
 #[derive(Debug, Clone, Default)]
 struct AdmittedFacts {
-    /// The warm row whose approved-command list let a `first_use` sandbox call skip the gate (see `Admitted`).
+    /// The warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
+    /// the gate saw). Dispatch fails closed unless it claims exactly that row.
     sandbox_pre: Option<uuid::Uuid>,
     /// The egress gate a registry tool or a `network: profile` sandbox was admitted under (its approval was decided on it); the
     /// runner refuses the call when its own resolution at spawn differs (`ToolInvocation::egress_admitted`). `None` = no comparison.
     egress: Option<crate::egress::EgressGate>,
 }
 
+/// What `admit_tool_call` hands to dispatch: the tool, the arguments to dispatch with (the model's, or the one guard's rewrite of
+/// them) and the guard that rewrote them, if any.
 struct Admitted<'a> {
     tool: &'a VisibleTool,
     arguments: serde_json::Value,
     rewritten_by: Option<String>,
     /// Set for a `run_agent` / `start_agent` call: what the agent arm admitted (`agent::admit`).
     agent: Option<agent::AgentAdmission>,
-    /// The warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
-    /// the gate saw). Dispatch fails closed unless it claims exactly that row.
     /// The warm row pre-approval and the egress gate admission decided on.
     facts: AdmittedFacts,
     /// The call's target scope, read once at admission (docs/specs/2026-12-24-v2-task-target-scope.md); every mint of the call

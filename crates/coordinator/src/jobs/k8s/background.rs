@@ -512,9 +512,10 @@ pub(super) mod background_tests {
         }
     }
 
-    /// A reload (an install into the runner's handle) changes the NEXT Job: a removed binding runs unprofiled.
+    /// A reload (an install into the runner's handle) changes the NEXT Job: a removed binding runs unprofiled, and a snapshot taken
+    /// before the install is unchanged.
     #[tokio::test]
-    async fn a_reload_changes_the_next_job_not_the_snapshot_a_spawn_took() {
+    async fn an_install_changes_the_next_job_and_leaves_an_earlier_snapshot_alone() {
         let t = tool();
         let (client, seen) = created_api();
         let r = egress_runner(client, &profiles_for(&t.name, &t.image));
@@ -531,7 +532,7 @@ pub(super) mod background_tests {
         assert!(job["spec"]["template"]["spec"].get("dnsPolicy").is_none_or(|d| d != "ClusterFirst"), "{job}");
     }
 
-    /// D2: a call admitted under one gate and spawned under another (a reload in between) is refused by both runner paths before any
+    /// Admission/spawn consistency: a call admitted under one gate and spawned under another (a reload in between) is refused by both runner paths before any
     /// Secret or Job; the same gate, or no admitted gate, creates the Job.
     #[tokio::test]
     async fn a_spawn_refuses_a_call_admitted_under_another_profile_version() {

@@ -880,7 +880,7 @@ mod dispatch_tests {
         }
     }
 
-    /// D2 for a warm profile pod: a call admitted under another gate than the one the profiles resolve now (a reload in between) is
+    /// Admission/spawn consistency for a warm profile pod: a call admitted under another gate than the one the profiles resolve now (a reload in between) is
     /// refused with the changed text before any row or pod.
     #[tokio::test]
     async fn dispatch_refuses_a_profile_call_whose_gate_changed_since_admission() {

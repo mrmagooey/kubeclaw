@@ -35,7 +35,8 @@ pub fn partition_segments(eligible: &[bool]) -> Vec<Segment> {
 }
 
 /// The operator egress gate of a registry tool (the same pure lookup `admit_tool_call` makes); `Unbound` for every other source.
-/// Resolved at partition time and again at admission, so the two cannot disagree.
+/// Resolved at partition time and again at admission; a reload in between can make them disagree, but admission (which decides the
+/// approval) runs serially even inside a parallel segment, and the runner compares the admitted gate at spawn.
 pub(super) fn egress_gate_of(jobs: &dyn JobRunner, tool: &VisibleTool) -> EgressGate {
     match &tool.source {
         ToolSource::Registry(manifest) => jobs.egress_gate(manifest),
