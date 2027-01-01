@@ -71,8 +71,8 @@ the `read` verb on it; everything that changes state needs `admin`. A holder of 
 `admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:usage`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
-Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
-who would gain or confer more than they hold: `403` with code `escalation_refused`.
+Mutations that grant access (roles, bindings, group membership, password and identity changes, capability service-token
+mint and rotate, and setting or changing a capability's `workload`) also refuse an actor who would gain or confer more than they hold: `403` with code `escalation_refused`.
 
 ### Authorization order
 
@@ -1436,12 +1436,13 @@ A token for `channel_type` `api` or workload `kubeclaw-api` is `409 reserved_cha
 
 Grant `admin:capabilities`, admin. Body (optional, may be empty): `{"ttl_secs": n}` in seconds (default 2592000, 30 days; maximum 7776000, 90 days).
 Response `{"token": "..."}`. `404` for an unknown capability; `409` for a capability that declares `workload` (it
-obtains tokens by exchange) or whose service principal is disabled.
+obtains tokens by exchange) or whose service principal is disabled. `400 invalid_name` when `svc:<name>` is not a valid principal name; `403 escalation_refused` unless the caller's grants dominate
+those of `svc:<name>` (checked before any token is minted or the epoch is bumped).
 
 ### POST /admin/registry/capabilities/:name/service-token/rotate
 
 Grant `admin:capabilities`, admin. Same body. Rotates the capability's token epoch, which invalidates every earlier
-token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets the new epoch and no token (`{"rotated": true, "epoch": n}`).
+token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets the new epoch and no token (`{"rotated": true, "epoch": n}`). The same `400` and `403` as minting.
 
 ## Secrets and services
 

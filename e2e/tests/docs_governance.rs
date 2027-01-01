@@ -16,10 +16,11 @@ fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
     for n in 481..=628 {
         assert_risk_exists(n);
     }
+    assert_risk_exists(632);
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert_eq!(
         highest_risk(&raw),
-        628,
+        632,
         "a new accepted risk changes the highest number: update this pin and docs_runtime_safety.rs"
     );
     assert_table_row(
@@ -98,4 +99,21 @@ fn the_task_scoped_workspace_risks_531_and_542_name_the_feature() {
             "risk {n} must name the task-scoped workspaces feature: {line}"
         );
     }
+}
+
+#[test]
+fn risk_632_and_the_bind_before_mint_rule_are_documented() {
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &state,
+        &["632. **Grants bound to a service principal after a token exists reach that token (service-token escalation guard).**"],
+    );
+    let install = read_norm("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &install,
+        &["Bind the capability's grants before minting its token; after widening its grants, rotate the token as an operator who holds them."],
+    );
+    assert_changelog_mentions(&["PROJECT-STATE risk 632"]);
 }

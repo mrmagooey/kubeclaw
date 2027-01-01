@@ -3389,6 +3389,7 @@ none` channels is denied by default.
    `kubeclaw-admin user disable svc:<cap>` revokes without rotating (mint or
    rotate on a disabled principal is refused with 409: enable it first). `mint` is also refused (409) for a
    capability that declares `workload` (G6a): it obtains its token by exchange.
+   Both need the caller to hold every grant of `svc:<cap>` (`403 escalation_refused` otherwise).
    Deleting the capability retires `svc:<cap>` (epoch bump, disable, direct
    role bindings deleted), so a re-registered capability of the same name
    inherits neither tokens nor grants.
@@ -3399,6 +3400,9 @@ none` channels is denied by default.
    and any `capability:<Y>` it calls. It ships with default `llm_call`,
    `tool_invocation` and `embedding_call` buckets, each of capacity 60 refilling 60 per hour (ensured on every mint/rotate, never
    overwriting values you tuned).
+   Bind the capability's grants before minting its token; after widening its grants, rotate the token as an operator who holds
+   them. A grant bound later reaches every token that already exists (binding does not bump the epoch), including one minted by
+   an operator who could not hold it (PROJECT-STATE risk 632).
 3. **Gateway settings** (coordinator environment):
 
    | Env var | Default |
@@ -6473,6 +6477,7 @@ kubeclaw-admin audit authz --resource service-token:docs_index
 The binding is escalation-guarded: you can bind a role granting `credential:github-api` only if your own effective grants
 dominate it. `admin:capabilities` writes the manifest (the ceiling) but cannot confer the grant.
 For the same reason, an `admin:capabilities` actor cannot set or change the `workload` of a capability whose principal already holds grants unless its own grants dominate them (403 `actor does not hold ...`, nothing stored); removing `workload` is always allowed, and deleting a capability removes its grants.
+Minting or rotating the capability's service token (`capability service-token mint|rotate`) is guarded the same way, because the token acts as `svc:<capability>`: an actor whose grants do not dominate the principal's is refused (403 `actor does not hold ...`, no token, epoch unchanged); a capability whose principal holds no grants needs only `admin:capabilities`. Grants bound after a token is minted (or a `workload` is set) reach that token or ServiceAccount, so bind grants first and rotate after widening them (risk 632).
 
 **Reading the audit row.** `exchanged` (the manifest declares no credentials), `exchanged;creds=a,b` (all survived),
 `exchanged;creds=a;withheld=b:not_granted,c:not_in_catalog` and `exchanged;withheld=b:not_granted` (none survived: no
@@ -6829,7 +6834,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:agent_runs` | listing and showing subagent runs (`agent-run list`, `get`) |
 | `admin:approvals` | listing tool-call approvals across users and denying a pending one (`approval list`, `get`, `deny`); there is no admin approve |
 | `admin:audit` | the authorization audit log (`audit authz`) |
-| `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens |
+| `admin:capabilities` | capability registry entries, and minting/rotating capability service tokens (which also needs every grant the capability's `svc:<capability>` principal holds: `403 escalation_refused` otherwise) |
 | `admin:channel_instances` | channel instances: put, get, list, delete, credential rotation |
 | `admin:channel_tokens` | minting channel adapter tunnel/broker tokens (`channel-token mint`) |
 | `admin:channels` | channel manifests in the registry |
