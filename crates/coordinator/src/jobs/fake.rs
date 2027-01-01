@@ -983,6 +983,7 @@ impl JobRunner for FakeJobRunner {
     async fn warm_start(&self, spec: &WarmPodSpec) -> anyhow::Result<()> {
         crate::jobs::check_sandbox_row(&spec.tool, &ServiceGrant::default())?;
         self.require_sandbox_ready(&spec.tool).await?;
+        crate::jobs::k8s::check_admitted(&self.egress.snapshot(), &spec.tool, spec.egress_admitted.as_ref()).map_err(|r| r.into_error())?;
         let mut w = self.warm.lock().unwrap();
         if w.forbid_start {
             return Err(anyhow::Error::new(kube::Error::Api(kube::core::ErrorResponse {
@@ -1406,6 +1407,10 @@ impl JobRunner for FakeJobRunner {
     ) -> anyhow::Result<JobResult> {
         crate::jobs::check_sandbox_row(tool, &ServiceGrant::default())?;
         self.require_sandbox_ready(tool).await?;
+        // The admission/spawn consistency check of the Kubernetes runner, against this fake's profiles now: nothing is recorded.
+        if let Some(refused) = crate::jobs::k8s::admitted_refusal(&self.egress.snapshot(), tool, inv.egress_admitted.as_ref()) {
+            return Ok(refused);
+        }
         let probe = self.workload_probe.lock().unwrap().clone();
         let registered = match (probe, inv.job_id) {
             (Some(pool), Some(id)) => kubeclaw_store::egress::workload_exists(&pool, id).await.ok(),
@@ -1508,6 +1513,10 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        // As the Kubernetes runner: a call whose profile changed since admission starts nothing and is not recorded.
+        if let Some(refused) = crate::jobs::k8s::admitted_refusal(&self.egress.snapshot(), &req.tool, req.inv.egress_admitted.as_ref()) {
+            return Ok(StartOutcome::Failed(refused));
+        }
         let probe = self.workload_probe.lock().unwrap().clone();
         let egress_registered = match probe {
             Some(pool) => kubeclaw_store::egress::workload_exists(&pool, req.task.0).await.ok(),
@@ -2256,6 +2265,42 @@ mod tests {
         f.set_warm_delete_leaves_pod(false);
         f.warm_delete("kc-warm-a").await.unwrap();
         assert_eq!(f.pods_with_volume(id).await.unwrap(), 0);
+    }
+
+    /// The fake makes the Kubernetes runner's admission/spawn comparison on all three start paths.
+    #[tokio::test]
+    async fn the_fake_refuses_a_call_admitted_under_another_gate_on_every_start_path() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let t = tool("t");
+        f.set_egress_profiles(std::sync::Arc::new(
+            crate::egress::EgressProfiles::parse(
+                &serde_json::json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": t.image}]}]}).to_string(),
+            )
+            .unwrap(),
+        ));
+        let stale = Some(crate::egress::EgressGate::Unbound);
+        let mut inv = invocation("t");
+        inv.egress_admitted = stale.clone();
+        let r = f.run(&t, &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(&r, JobResult::Error { stderr_tail, .. } if stderr_tail.contains("changed while this call was being started")), "{r:?}");
+        assert!(f.received().is_empty());
+        let spec = crate::jobs::WarmPodSpec {
+            pod_name: "kc-warm-x".into(),
+            warm_id: vid(9),
+            tool: t.clone(),
+            lifetime: std::time::Duration::from_secs(60),
+            work: crate::jobs::WorkSource::EmptyDir,
+            mounts: vec![],
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: stale,
+        };
+        let e = f.warm_start(&spec).await.unwrap_err().to_string();
+        assert!(e.contains("changed while this call was being started"), "{e}");
+        assert_eq!(f.warm_starts(), 0);
+        // The current gate passes.
+        inv.egress_admitted = Some(crate::jobs::JobRunner::egress_gate(&f, &t));
+        let r = f.run(&t, &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        assert!(!format!("{r:?}").contains("changed while"), "{r:?}");
     }
 
     fn running_pod(f: &FakeJobRunner, name: &str) {

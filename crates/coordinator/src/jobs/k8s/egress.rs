@@ -242,8 +242,9 @@ impl K8sJobRunner {
     }
 }
 
-/// The admission/spawn consistency check: `admitted` (when known) must equal the gate the spawn's snapshot resolves.
-fn check_admitted(
+/// The admission/spawn consistency check: `admitted` (when known) must equal the gate the spawn's snapshot resolves. Shared with the
+/// fake runner, so turn-level tests see the same refusal.
+pub(crate) fn check_admitted(
     profiles: &crate::egress::EgressProfiles,
     tool: &ToolManifestRow,
     admitted: Option<&crate::egress::EgressGate>,
@@ -255,6 +256,21 @@ fn check_admitted(
     let key = egress_key(tool).unwrap_or(&tool.name);
     tracing::warn!(tool = %key, "egress profile changed between admission and spawn: tool call refused");
     Err(EgressRefusal::Changed(crate::egress::changed_message(key)))
+}
+
+/// `check_admitted` in the shape a runner returns: the `JobResult` the Kubernetes runner gives a refused call (the changed text for a
+/// registry row, the fixed sandbox refusal marker for a sandbox row), or `None` when the gates agree.
+pub(crate) fn admitted_refusal(
+    profiles: &crate::egress::EgressProfiles,
+    tool: &ToolManifestRow,
+    admitted: Option<&crate::egress::EgressGate>,
+) -> Option<crate::jobs::JobResult> {
+    let refusal = check_admitted(profiles, tool, admitted).err()?;
+    let stderr_tail = match refusal {
+        _ if tool.sandbox.is_some() => crate::jobs::SANDBOX_REFUSED.to_string(),
+        other => other.to_string(),
+    };
+    Some(crate::jobs::JobResult::Error { exit_code: 1, stderr_tail })
 }
 
 fn egress_for_unscoped<'p>(

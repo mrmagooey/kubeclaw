@@ -744,7 +744,7 @@ pub use spec::{build_job_spec, build_job_spec_with, build_warm_pod, BackgroundSp
 pub use scope_policy_ops::{policy_forbidden, render as render_policy_metrics};
 pub(crate) use scope_policy_ops::set_active as set_policies_active;
 pub use warm::warm_forbidden;
-pub(crate) use egress::{egress_gate_of, warm_policy_failed, warm_scope_refusal};
+pub(crate) use egress::{admitted_refusal, check_admitted, egress_gate_of, warm_policy_failed, warm_scope_refusal};
 pub(crate) use exit::tool_job_failed;
 pub(crate) use warm::warm_exec_line;
 pub(crate) use warm::{assemble_out_read, OutStatus};

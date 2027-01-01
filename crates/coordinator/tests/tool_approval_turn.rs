@@ -1016,6 +1016,47 @@ async fn a_reloaded_profile_applies_to_the_next_call() {
     assert_eq!(w.sink.prompts().len(), 1);
 }
 
+const CHANGED_PLAIN: &str =
+    "the operator's egress profile for 'reg_gated' changed while this call was being started; call the tool again";
+
+/// Admission/spawn consistency, end to end: a call admitted (and approved) under one profile version reaches the runner with that gate;
+/// a reload while its approval is pending changes the profile, so the runner refuses it with the changed text and runs nothing.
+#[tokio::test]
+async fn a_reload_during_a_pending_approval_refuses_the_call_at_spawn() {
+    let w = world(vec![batch(vec![call("c1", "reg_gated", json!({}))]), done()]).await;
+    bind_one(&w, "reg_gated", &tool_image("reg_gated"), Some(false));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    // The reload lands while the (manifest) approval is pending: the profile now forces approval, so its gate differs.
+    bind_one(&w, "reg_gated", &tool_image("reg_gated"), Some(true));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
+    finish(&w, r).await;
+    assert!(w.jobs.received().is_empty(), "no Job ran");
+    assert_eq!(text_of(&w, 1, "c1"), format!("tool exited 1: {CHANGED_PLAIN}"));
+    // Control: the same reload to an EQUAL file runs the call.
+    let ok = world(vec![batch(vec![call("c1", "reg_gated", json!({}))]), done()]).await;
+    bind_one(&ok, "reg_gated", &tool_image("reg_gated"), Some(false));
+    let r = spawn_turn(&ok, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&ok, 1).await;
+    bind_one(&ok, "reg_gated", &tool_image("reg_gated"), Some(false));
+    assert_eq!(decide(&ok, "c1", &code, Decision::Approve).await, Ok(()));
+    finish(&ok, r).await;
+    assert_eq!(ok.jobs.received().len(), 1, "an unchanged profile runs the call");
+}
+
+/// The same for a background tool: the start is refused by the runner and no background Job is started.
+#[tokio::test]
+async fn a_reload_during_a_pending_approval_refuses_a_background_start() {
+    let w = world(vec![batch(vec![call("c1", "bg_gated", json!({"x": 1}))]), done()]).await;
+    bind_one(&w, "bg_gated", &tool_image("bg_gated"), None);
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": []})));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
+    finish(&w, r).await;
+    assert!(w.jobs.started().is_empty(), "no background Job was started");
+}
+
 /// A binding that lists the old and the new image of a rollout binds a tool registered with either: the profile applies (here its
 /// forced approval prompts), and an image outside the list still fails closed.
 #[tokio::test]

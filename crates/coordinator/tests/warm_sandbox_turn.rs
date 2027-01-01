@@ -856,6 +856,52 @@ async fn a_profile_change_replaces_a_warm_profile_pod_at_its_next_claim() {
     assert_ne!(posture(&before), posture(&after));
 }
 
+/// Admission/spawn consistency for sandboxes: a `network: profile` sandbox call whose profile is reloaded while its approval is
+/// pending is refused before anything runs, per call (by the runner: the fixed sandbox refusal) and warm (at the warm dispatch: the
+/// changed text).
+#[tokio::test]
+async fn a_reload_during_a_pending_sandbox_approval_refuses_the_call() {
+    let bind = |ping: bool, name: &str| {
+        Arc::new(
+            kubeclaw_coordinator::egress::EgressProfiles::parse(
+                &json!({"profiles": [{"name": "scan", "ping": ping, "tools": [{"name": format!("sandbox:{name}"), "image": IMAGE}]}]})
+                    .to_string(),
+            )
+            .unwrap(),
+        )
+    };
+    for warm in [false, true] {
+        let mut s = warm_sb("p_gate", "always", &["/bin/cat"]);
+        if !warm {
+            s.warm = None;
+        }
+        let w = world(vec![batch(vec![call("c1", args("p_gate", json!(["/bin/cat", "a"])))]), done()], vec![s], Opts::default()).await;
+        sqlx::query("UPDATE sandbox_manifest SET network = 'profile' WHERE name = $1")
+            .bind("p_gate")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        w.jobs.set_egress_profiles(bind(false, "p_gate"));
+        let r = spawn_turn(&w, "c1").await;
+        let code = prompt(&w, 1).await;
+        w.jobs.set_egress_profiles(bind(true, "p_gate"));
+        decide(&w, "c1", &code, Decision::Approve).await;
+        finish(r).await;
+        let (text, is_error) = seen(&w, "c1");
+        assert!(is_error, "warm={warm}: {text}");
+        if warm {
+            assert_eq!(
+                text,
+                "the operator's egress profile for 'sandbox:p_gate' changed while this call was being started; call the tool again"
+            );
+        } else {
+            assert!(!text.contains("/bin/cat a"), "warm={warm}: {text}");
+        }
+        assert!(w.jobs.received().is_empty(), "warm={warm}: no per-call Job ran");
+        assert_eq!((w.jobs.warm_starts(), w.jobs.warm_execs()), (0, 0), "warm={warm}: no pod");
+    }
+}
+
 #[tokio::test]
 async fn the_generation_survives_the_row_so_a_call_after_idle_expiry_gets_the_reset_note() {
     let s = warm_sb("w_gen", "never", &["/bin/cat"]);
