@@ -71,8 +71,8 @@ the `read` verb on it; everything that changes state needs `admin`. A holder of 
 `admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:usage`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
-Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
-who would gain or confer more than they hold: `403` with code `escalation_refused`.
+Mutations that grant access (roles, bindings, group membership, password and identity changes, capability service-token
+mint and rotate, and setting or changing a capability's `workload`) also refuse an actor who would gain or confer more than they hold: `403` with code `escalation_refused`.
 
 ### Authorization order
 

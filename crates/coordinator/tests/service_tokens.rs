@@ -4,7 +4,7 @@
 
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
-use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -61,9 +61,18 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
 }
 
 async fn spawn_admin_server_with_ring(pool: PgPool, ring: KeyRing) -> std::net::SocketAddr {
+    let policy = Arc::new(SqlPolicyEngine::new(pool.clone()));
+    spawn_admin_server_with_policy(pool, ring, policy).await
+}
+
+async fn spawn_admin_server_with_policy(
+    pool: PgPool,
+    ring: KeyRing,
+    policy: Arc<dyn PolicyEngine>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
-        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        policy,
         pool,
         Arc::new(Catalog { entries: vec![] }),
         Arc::new(ConnectionRegistry::new()),
@@ -744,6 +753,13 @@ async fn mint_and_rotate_need_the_actor_to_dominate_the_service_principals_grant
         .await
         .unwrap();
 
+    // Malformed input is a 400 and never a permission probe: a bad ttl answers before the guard (no audit row).
+    for suffix in ["", "/rotate"] {
+        let (s, v) =
+            post_service_token(&client, addr, &token, "rag", suffix, json!({"ttl_secs": 0})).await;
+        assert_eq!(s, 400, "{suffix}: {v}");
+        assert_eq!(v["code"], "invalid_ttl", "{suffix}: {v}");
+    }
     for suffix in ["", "/rotate"] {
         let (s, v) = post_service_token(&client, addr, &token, "rag", suffix, json!({})).await;
         assert_eq!(s, 403, "{suffix}: {v}");
@@ -895,4 +911,122 @@ async fn an_invalid_capability_name_is_400_invalid_name_on_mint_and_rotate() {
         .await
         .unwrap();
     assert_eq!(services, 0, "no principal was created");
+}
+
+/// Rotating a capability that declares `workload` returns no token, but it revokes every token and forces a
+/// re-exchange, so it is guarded too: 403, epoch unchanged.
+#[tokio::test]
+async fn a_refused_rotate_of_a_workload_capability_keeps_the_epoch() {
+    let (pool, _c) = test_pool().await;
+    let (addr, _ring, token) = setup_admin_with_cap(&pool, "rag").await;
+    let client = reqwest::Client::new();
+    assert_eq!(mint_status(&client, addr, &token, "").await, 201);
+    let svc_id: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:rag'"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    grant(&pool, &PrincipalId(svc_id), "invoke", "credential:c00").await;
+    let root = seed_local_user(&pool, "root", "root password 1234").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let rtok = login(&client, addr, "root", "root password 1234").await;
+    let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let put = client
+        .put(format!("http://{addr}/admin/registry/capabilities/rag"))
+        .bearer_auth(&rtok)
+        .json(&json!({"name": "rag", "image": format!("ghcr.io/x/rag@sha256:{digest}"),
+                      "endpoint": "https://rag.caps.svc.cluster.local:8080/mcp", "credentials": [], "hooks": [], "uses": {"llm": true},
+                      "workload": {"namespace": "caps", "service_account": "rag"}}))
+        .send()
+        .await
+        .unwrap();
+    let put_status = put.status();
+    assert!(
+        put_status.is_success(),
+        "{put_status:?} {}",
+        put.text().await.unwrap()
+    );
+    let epoch = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i32>(
+                r#"SELECT token_epoch FROM "user" WHERE username = 'svc:rag'"#,
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let e0 = epoch().await;
+    let (s, v) = post_service_token(&client, addr, &token, "rag", "/rotate", json!({})).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (403, Some("escalation_refused")),
+        "{v}"
+    );
+    assert_eq!(
+        epoch().await,
+        e0,
+        "a refused rotate must not bump the epoch"
+    );
+    // Positive control: admin:* rotates and gets the epoch, no token.
+    let (s, v) = post_service_token(&client, addr, &rtok, "rag", "/rotate", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v, json!({"rotated": true, "epoch": e0 + 1}));
+}
+
+/// Authorizes through the real engine, but every `effective_grants` read fails: the guard's own read.
+struct FailingEffectiveGrants {
+    inner: SqlPolicyEngine,
+}
+
+#[async_trait::async_trait]
+impl PolicyEngine for FailingEffectiveGrants {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        self.inner.authorize(req).await
+    }
+
+    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+        anyhow::bail!("simulated effective_grants failure")
+    }
+}
+
+/// The guard fails closed: a grant read that fails is a 500, no token, no epoch bump.
+#[tokio::test]
+async fn the_guard_fails_closed_when_the_grants_cannot_be_read() {
+    let (pool, _c) = test_pool().await;
+    let svc = kubeclaw_store::identity::create_service_principal(&pool, "rag")
+        .await
+        .unwrap();
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let policy: Arc<dyn PolicyEngine> = Arc::new(FailingEffectiveGrants {
+        inner: SqlPolicyEngine::new(pool.clone()),
+    });
+    let addr = spawn_admin_server_with_policy(pool.clone(), KeyRing::generate("k1"), policy).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let put = client
+        .put(format!("http://{addr}/admin/registry/capabilities/rag"))
+        .bearer_auth(&token)
+        .json(&json!({"name": "rag", "image": format!("ghcr.io/x/rag@sha256:{digest}"),
+                      "endpoint": "http://x:8080/mcp", "credentials": [], "hooks": [], "uses": {"llm": true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+    for suffix in ["", "/rotate"] {
+        let (s, v) = post_service_token(&client, addr, &token, "rag", suffix, json!({})).await;
+        assert_eq!(s, 500, "{suffix}: {v}");
+        assert!(v.get("token").is_none(), "{suffix}: {v}");
+    }
+    let epoch: i32 = sqlx::query_scalar(r#"SELECT token_epoch FROM "user" WHERE id = $1"#)
+        .bind(svc.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        epoch, svc.token_epoch,
+        "a failed guard must not bump the epoch"
+    );
 }

@@ -3720,7 +3720,7 @@ Common causes:
 | 401 `invalid token` from the broker | the broker token expired (`broker_expires_at`) or was signed by a retired key: exchange again |
 | 404 `operation_not_configured` on `/v1/service-token` | the coordinator has no TokenReview client (a stripped build) |
 | 409 on `service-token mint` | the capability declares `workload`: obtain the token by exchange ([section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
-| 403 `escalation_refused` on `service-token mint` or `rotate` | the operator does not hold a grant your `svc:<capability>` principal holds; an operator who does must mint |
+| 403 `escalation_refused` on `service-token mint` or `rotate` | the operator does not hold a grant your `svc:<capability>` principal holds; an operator who does must mint or rotate |
 
 If the coordinator cannot mint a delegation token for a call (for example an
 empty conversation reference), your capability hook or tool call is skipped or

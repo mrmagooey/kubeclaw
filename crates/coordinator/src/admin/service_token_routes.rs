@@ -217,9 +217,10 @@ pub async fn mint_service_token_route(
 
 /// Order: 400 invalid_name, 409 service_principal_disabled, 400 invalid_ttl (legacy capabilities), 403
 /// escalation_refused, then the epoch bump (404 when there is no principal), the default buckets and the token. So a
-/// refused rotate bumps no epoch, repairs no bucket and mints nothing. A grant bound to the principal between the
-/// guard and the epoch bump is not seen; binding it already required an actor who dominates it (the same
-/// read-then-write shape as the workload guard).
+/// refused rotate bumps no epoch, repairs no bucket and mints nothing. With no principal there is nothing to dominate
+/// and the guard is skipped (the epoch bump then answers 404; a principal a concurrent mint creates in between has no
+/// grants). A grant bound to the principal between the guard and the epoch bump is not seen, the same read-then-write
+/// shape as the workload guard; grants bound after a token exists reach it (PROJECT-STATE risk 632).
 pub async fn rotate_service_token_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: admin, .. }: Authed,
