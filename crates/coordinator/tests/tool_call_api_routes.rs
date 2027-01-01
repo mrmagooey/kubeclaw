@@ -41,14 +41,17 @@ use uuid::Uuid;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
-const ALL: [&str; 6] = [
+const ALL: [&str; 7] = [
     "api:agent_runs",
     "api:tool_calls",
     "agent:general",
     "tool:plain",
     "tool:reg_gated",
     "tool:failing",
+    "tool:slow",
 ];
+/// How long a `slow` Job stays in flight before it answers.
+const SLOW_HOLD: Duration = Duration::from_secs(8);
 
 // ------------------------------------------------------------------------------------------------ the model
 
@@ -239,7 +242,7 @@ async fn world_limits(
     seed_password(&pool, ann).await;
     seed_password(&pool, bob).await;
     // `other` is registered and granted to nobody.
-    for t in ["plain", "reg_gated", "failing", "other"] {
+    for t in ["plain", "reg_gated", "failing", "other", "slow"] {
         insert_tool(&pool, t).await;
     }
     sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'reg_gated'")
@@ -264,7 +267,9 @@ async fn world_limits(
                 json!({"content": [{"type": "text", "text": "upstream returned 500"}], "isError": true}),
             ),
         ),
-    ])));
+        ("slow".to_string(), job_ok("slow-out")),
+    ]))
+    .with_hold("slow", SLOW_HOLD));
     deps.jobs = jobs.clone();
     deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
         poll_interval: POLL,
@@ -1881,5 +1886,42 @@ async fn the_views_name_the_bound_task_and_the_subject() {
         audit_row.starts_with("task created (bound to task ")
             && audit_row.contains(&format!("subject {}", sam.0)),
         "{audit_row}"
+    );
+}
+
+#[tokio::test]
+async fn a_running_bound_call_is_stopped_when_its_task_ends() {
+    let _s = SERIAL.lock().await;
+    let (w, sam, task) = bound_world((true, true), None).await;
+    let id = ann_calls(&w, bound("slow", "echo", "Eng-1")).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.deps))
+        .await
+        .expect("the agent pass must not hang");
+    // The Job is in flight (held for SLOW_HOLD): the watcher, not the start check, must see the task end.
+    tokio::time::timeout(WAIT, async {
+        while w.jobs.job_ids_for("slow").is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the Job never started");
+    kubeclaw_store::task::cancel_task_as(&w.pool, kubeclaw_store::task::TaskId(task), sam, "test")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(WAIT, w.deps.background.wait_agents_idle())
+        .await
+        .expect("the run stops");
+    assert!(
+        started.elapsed() < SLOW_HOLD,
+        "stopped by the watcher, not by the Job's end"
+    );
+    let ended = get_call(&w, &w.ann_token.clone(), id).await.body;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert!(
+        ended["result"]
+            .as_str()
+            .is_some_and(|t| t.contains(kubeclaw_coordinator::task::agent::BOUND_TASK_ENDED_TEXT)),
+        "{ended}"
     );
 }
