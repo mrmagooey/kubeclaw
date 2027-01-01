@@ -356,6 +356,9 @@ pub struct FakeJobRunner {
     /// (tool name, the Job id the call carried, whether its `egress_workload` row existed when `run` was entered). The second is checked only
     /// when `probe_egress_workloads` gave this fake a pool.
     job_ids: Mutex<Vec<RecordedJobId>>,
+    /// (tool name, the Job name the real runner would create: `k8s::tool_job_name(tool, turn_id, job_id)`, `None` without a job id) of
+    /// every `run`.
+    job_names: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, `timeout_seconds` of the manifest row the call ran with) of every `run`.
     timeouts: Mutex<Vec<(String, i32)>>,
     /// The tool name of every `run` future dropped before it answered (a cancelled call: the real runner deletes the Job then).
@@ -390,6 +393,10 @@ impl FakeJobRunner {
     /// (job id, whether its egress workload row existed at dispatch; `None` unless probing) of every call to `tool_name`, in call order.
     pub fn job_ids_for(&self, tool_name: &str) -> Vec<(Option<uuid::Uuid>, Option<bool>)> {
         self.job_ids.lock().unwrap().iter().filter(|(n, ..)| n == tool_name).map(|(_, j, r)| (*j, *r)).collect()
+    }
+    /// The Job name the real runner would have created for every call to `tool_name`, in call order (`None` for a call with no job id).
+    pub fn job_names_for(&self, tool_name: &str) -> Vec<Option<String>> {
+        self.job_names.lock().unwrap().iter().filter(|(n, _)| n == tool_name).map(|(_, j)| j.clone()).collect()
     }
     /// The `timeout_seconds` of the manifest row of every call to `tool_name`, in call order (the Job's deadline derives from it).
     pub fn timeouts_for(&self, tool_name: &str) -> Vec<i32> {
@@ -684,6 +691,7 @@ impl FakeJobRunner {
             policy_list_hook: Mutex::new(None),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
             job_ids: Mutex::new(Vec::new()),
+            job_names: Mutex::new(Vec::new()),
             timeouts: Mutex::new(Vec::new()),
             dropped: Mutex::new(Vec::new()),
             workload_probe: Mutex::new(None),
@@ -1412,6 +1420,8 @@ impl JobRunner for FakeJobRunner {
             _ => None,
         };
         self.job_ids.lock().unwrap().push((tool.name.clone(), inv.job_id, registered));
+        let job_name = inv.job_id.map(|id| crate::jobs::k8s::tool_job_name(&tool.name, &inv.turn_id, id));
+        self.job_names.lock().unwrap().push((tool.name.clone(), job_name));
         self.timeouts.lock().unwrap().push((tool.name.clone(), tool.timeout_seconds));
         let mut answered = DropRecord { dropped: &self.dropped, tool: &tool.name, answered: false };
         let document = match (&tool.exec, &inv.exec_spec) {

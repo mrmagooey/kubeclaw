@@ -398,7 +398,8 @@ pub(crate) struct RunResult {
     pub pending: Option<Uuid>,
     /// The run's most recent approval request that is no longer pending (`None` for a run that cannot park).
     pub last_approval: Option<kubeclaw_store::approval_request::LastApproval>,
-    /// A direct tool call's Kubernetes Job (`None` for an agent run, before dispatch, and after the registration was pruned).
+    /// The Job name a direct tool call was registered under at dispatch (`None` for an agent run, before dispatch, and after the
+    /// registration was pruned). The Job itself may not exist (its creation failed, or the runner is not Kubernetes).
     pub job_name: Option<String>,
 }
 

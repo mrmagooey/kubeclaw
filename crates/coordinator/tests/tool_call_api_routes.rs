@@ -133,6 +133,8 @@ struct W {
     /// The only strong reference to the starter (the admin state holds a `Weak`).
     _launcher: Arc<TurnAgentLauncher>,
     llm: Arc<Scripted>,
+    /// The runner `deps.jobs` holds (to read what it was asked to run).
+    jobs: Arc<FakeJobRunner>,
     addr: std::net::SocketAddr,
     http: reqwest::Client,
     ann: PrincipalId,
@@ -241,7 +243,7 @@ async fn world_full(
         Arc::new(FakeCapability::new(vec![], HashMap::new())),
         Arc::new(RecordingSink::default()),
     );
-    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::from([
+    let jobs = Arc::new(FakeJobRunner::new(HashMap::from([
         ("plain".to_string(), job_ok("plain-out")),
         ("reg_gated".to_string(), job_ok("gated-out")),
         (
@@ -251,6 +253,7 @@ async fn world_full(
             ),
         ),
     ])));
+    deps.jobs = jobs.clone();
     deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
         poll_interval: POLL,
         agent_run_max_resumes: 0,
@@ -278,6 +281,7 @@ async fn world_full(
         deps,
         _launcher: launcher,
         llm,
+        jobs,
         addr,
         http: reqwest::Client::new(),
         ann,
@@ -552,6 +556,8 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
     let job_name = kubeclaw_coordinator::jobs::k8s::tool_job_name(&tool, &turn_id, job_id);
     assert!(job_name.starts_with("kubeclaw-tool-plain-"), "{job_name}");
     assert_eq!(got.body["job_name"], json!(job_name), "{}", got.body);
+    // ... and it is the Job the runner was asked to create (named from the invocation it received, not from the row).
+    assert_eq!(w.jobs.job_names_for("plain"), vec![Some(job_name)], "the runner's Job");
     // No request reached a model, and the tool ran exactly once.
     assert_eq!(*w.llm.requests.lock().unwrap(), 0, "a model was asked");
     let (profile, model, tool_calls): (String, Option<String>, i32) =
