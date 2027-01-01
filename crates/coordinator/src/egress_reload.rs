@@ -127,7 +127,7 @@ pub fn spawn(
     handle: EgressProfilesHandle,
     every: Duration,
     shutdown: kubeclaw_broker::shutdown::Shutdown,
-) {
+) -> tokio::task::JoinHandle<()> {
     crate::supervise::spawn_loop("egress_profiles_reload", move |loop_handle| async move {
         let mut reloader = Reloader::new(path, handle);
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -148,7 +148,7 @@ pub fn spawn(
                 crate::supervise::PassResult::Ok
             });
         }
-    });
+    })
 }
 
 /// `kubeclaw_egress_profile_reloads_total` for `applied` or `rejected`.
@@ -184,7 +184,7 @@ mod tests {
     use serde_json::json;
 
     /// The counters and the gauge are process-wide: every test here holds this.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn v(image: &str) -> String {
         json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": image}]}]})
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn a_changed_file_is_applied_and_counted_once() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let (path, h, mut r) = setup(dir.path(), &v("img:1"));
         let applied = reloads_total("applied");
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn an_invalid_or_unreadable_file_keeps_the_last_valid_profiles() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let (path, h, mut r) = setup(dir.path(), &v("img:1"));
         let kept = h.snapshot();
@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn reverting_to_the_loaded_content_clears_the_rejection_without_an_install() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let (path, h, mut r) = setup(dir.path(), &v("img:1"));
         let kept = h.snapshot();
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn a_whitespace_only_edit_installs_nothing() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let (path, h, mut r) = setup(dir.path(), &v("img:1"));
         let kept = h.snapshot();
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn a_configmap_symlink_swap_is_followed() {
         use std::os::unix::fs::symlink;
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         std::fs::create_dir(d.join("..2027_a")).unwrap();
@@ -371,6 +371,53 @@ mod tests {
         assert!(
             !out.contains("profile=") && !out.contains("tool="),
             "no profile or tool label: {out}"
+        );
+    }
+
+    /// `kubeclaw_loop_passes_total{loop="egress_profiles_reload",result}` and `kubeclaw_loop_running` read back from the exposition.
+    fn loop_metric(family: &str, labels: &str) -> u64 {
+        let mut out = String::new();
+        crate::supervise::render(&mut out);
+        let key = format!("{family}{{loop=\"egress_profiles_reload\"{labels}}} ");
+        out.lines()
+            .find_map(|l| l.strip_prefix(key.as_str()))
+            .map_or(0, |v| v.trim().parse::<f64>().unwrap() as u64)
+    }
+
+    /// The loop: a refused file makes its passes `failed`, a valid one `ok` and installs it; the shutdown signal ends it normally.
+    #[tokio::test]
+    async fn the_loop_reloads_counts_its_passes_and_ends_on_shutdown() {
+        let _g = SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        std::fs::write(&path, "not json").unwrap();
+        let h = EgressProfilesHandle::from(parsed(&v("img:1")));
+        let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
+        let failed = loop_metric("kubeclaw_loop_passes_total", ",result=\"failed\"");
+        let ok = loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"");
+        let join = spawn(path.clone(), h.clone(), Duration::from_millis(20), shutdown);
+        let wait = |cond: Box<dyn Fn() -> bool + Send>| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !cond() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("condition never held");
+        };
+        wait(Box::new(move || loop_metric("kubeclaw_loop_passes_total", ",result=\"failed\"") > failed)).await;
+        assert!(bound(&h, "img:1"), "a refused file keeps the last valid profiles");
+        std::fs::write(&path, v("img:2")).unwrap();
+        let h2 = h.clone();
+        wait(Box::new(move || bound(&h2, "img:2"))).await;
+        wait(Box::new(move || loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"") > ok)).await;
+        assert_eq!(loop_metric("kubeclaw_loop_running", ""), 1);
+        trigger.fire();
+        tokio::time::timeout(Duration::from_secs(10), join).await.expect("the loop ends on shutdown").unwrap();
+        assert_eq!(loop_metric("kubeclaw_loop_running", ""), 0);
+        assert!(
+            !crate::supervise::LoopHealth::global().ended().contains(&"egress_profiles_reload"),
+            "a shutdown is a normal end, not a crash"
         );
     }
 }

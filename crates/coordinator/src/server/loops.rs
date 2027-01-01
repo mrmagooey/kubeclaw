@@ -164,7 +164,7 @@ pub fn spawn_background_loops(
     // Every replica re-reads the operator egress profiles file on change (kept on the admin state's handle, shared with the runner).
     if let Some(path) = &config.egress_profiles_path {
         let handle = wiring.admin_state.egress_profiles.clone();
-        crate::egress_reload::spawn(path.clone(), handle, crate::egress_reload::RELOAD_EVERY, shutdown.clone());
+        let _reload = crate::egress_reload::spawn(path.clone(), handle, crate::egress_reload::RELOAD_EVERY, shutdown.clone());
     }
     spawn_registry_sync(wiring, shutdown);
     spawn_peer_check(wiring, shutdown);
