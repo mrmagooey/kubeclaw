@@ -1,6 +1,8 @@
 //! Migration 0135 (docs/specs/2026-10-26-v2-egress-profiles.md, amendment 2027-01-01): `tool_manifest.network`, a tool's declared
 //! need for an operator egress profile, and its round trip through the registry readers.
-use kubeclaw_store::registry::{get_tool, list_tools, put_tool, tool_network_from_db, ToolManifest, ToolNetwork};
+use kubeclaw_store::registry::{
+    get_tool, list_tools, put_tool, tool_network_from_db, ToolManifest, ToolNetwork,
+};
 use serde_json::json;
 
 const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -66,18 +68,34 @@ async fn the_network_column_accepts_only_profile_or_null() {
 #[tokio::test]
 async fn a_declared_network_round_trips_and_an_undeclared_one_reads_none() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
-    put_tool(&pool, &tool(Some(ToolNetwork::Profile))).await.unwrap();
-    let got = get_tool(&pool, "t").await.unwrap().unwrap();
-    assert_eq!(got.network, Some(ToolNetwork::Profile));
-    assert_eq!(serde_json::to_value(&got).unwrap()["network"], json!("profile"));
-    assert_eq!(list_tools(&pool).await.unwrap()[0].network, Some(ToolNetwork::Profile), "the list reader carries it too");
-    let stored: Option<String> = sqlx::query_scalar("SELECT network FROM tool_manifest WHERE name = 't'")
-        .fetch_one(&pool)
+    put_tool(&pool, &tool(Some(ToolNetwork::Profile)))
         .await
         .unwrap();
+    let got = get_tool(&pool, "t").await.unwrap().unwrap();
+    assert_eq!(got.network, Some(ToolNetwork::Profile));
+    assert_eq!(
+        serde_json::to_value(&got).unwrap()["network"],
+        json!("profile")
+    );
+    assert_eq!(
+        list_tools(&pool).await.unwrap()[0].network,
+        Some(ToolNetwork::Profile),
+        "the list reader carries it too"
+    );
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT network FROM tool_manifest WHERE name = 't'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(stored.as_deref(), Some("profile"));
-    let sql_rows = kubeclaw_store::registry::load_tool_manifest_sql_rows(&pool).await.unwrap();
-    assert_eq!(sql_rows[0].network.as_deref(), Some("profile"), "the coordinator's reader selects it");
+    let sql_rows = kubeclaw_store::registry::load_tool_manifest_sql_rows(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sql_rows[0].network.as_deref(),
+        Some("profile"),
+        "the coordinator's reader selects it"
+    );
 
     put_tool(&pool, &tool(None)).await.unwrap();
     let got = get_tool(&pool, "t").await.unwrap().unwrap();
@@ -91,7 +109,10 @@ async fn a_declared_network_round_trips_and_an_undeclared_one_reads_none() {
 #[test]
 fn tool_network_from_db_fails_closed() {
     assert_eq!(tool_network_from_db("t", None), None);
-    assert_eq!(tool_network_from_db("t", Some("profile")), Some(ToolNetwork::Profile));
+    assert_eq!(
+        tool_network_from_db("t", Some("profile")),
+        Some(ToolNetwork::Profile)
+    );
     assert_eq!(
         tool_network_from_db("t", Some("x")),
         Some(ToolNetwork::Profile),

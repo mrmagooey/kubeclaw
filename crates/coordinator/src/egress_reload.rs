@@ -136,9 +136,16 @@ pub async fn log_unbound_declared(pool: &sqlx::PgPool, profiles: &EgressProfiles
             return;
         }
     };
-    let tools: Vec<&str> = tools.iter().filter(|t| t.network.is_some()).map(|t| t.name.as_str()).collect();
-    let sandboxes: Vec<&str> =
-        sandboxes.iter().filter(|s| s.network == "profile").map(|s| s.name.as_str()).collect();
+    let tools: Vec<&str> = tools
+        .iter()
+        .filter(|t| t.network.is_some())
+        .map(|t| t.name.as_str())
+        .collect();
+    let sandboxes: Vec<&str> = sandboxes
+        .iter()
+        .filter(|s| s.network == "profile")
+        .map(|s| s.name.as_str())
+        .collect();
     for line in crate::egress::unbound_declared_lines(profiles, &tools, &sandboxes) {
         tracing::warn!("{line}");
     }
@@ -427,7 +434,13 @@ mod tests {
         let applied = Arc::new(std::sync::Mutex::new(Vec::<Arc<EgressProfiles>>::new()));
         let seen = applied.clone();
         let on_applied = move |p: Arc<EgressProfiles>| seen.lock().unwrap().push(p);
-        let join = spawn(path.clone(), h.clone(), Duration::from_millis(20), on_applied, shutdown);
+        let join = spawn(
+            path.clone(),
+            h.clone(),
+            Duration::from_millis(20),
+            on_applied,
+            shutdown,
+        );
         let wait = |cond: Box<dyn Fn() -> bool + Send>| async move {
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !cond() {
@@ -452,8 +465,18 @@ mod tests {
             loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"") > ok
         }))
         .await;
-        assert_eq!(applied.lock().unwrap().len(), 1, "a refused file is not applied; the valid one is, once");
-        assert!(bound(&EgressProfilesHandle::from(applied.lock().unwrap()[0].clone()), "img:2"), "it gets the installed profiles");
+        assert_eq!(
+            applied.lock().unwrap().len(),
+            1,
+            "a refused file is not applied; the valid one is, once"
+        );
+        assert!(
+            bound(
+                &EgressProfilesHandle::from(applied.lock().unwrap()[0].clone()),
+                "img:2"
+            ),
+            "it gets the installed profiles"
+        );
         // An equal file (only whitespace differs) and a refused one: no call.
         let passes = |n: u64| {
             let start = loop_metric("kubeclaw_loop_passes_total", ",result=\"ok\"")
@@ -468,11 +491,19 @@ mod tests {
         wait(Box::new(passes(3))).await;
         std::fs::write(&path, "not json").unwrap();
         wait(Box::new(passes(3))).await;
-        assert_eq!(applied.lock().unwrap().len(), 1, "an equal, unchanged or refused file calls nothing");
+        assert_eq!(
+            applied.lock().unwrap().len(),
+            1,
+            "an equal, unchanged or refused file calls nothing"
+        );
         std::fs::write(&path, v("img:3")).unwrap();
         let h3 = h.clone();
         wait(Box::new(move || bound(&h3, "img:3"))).await;
-        assert_eq!(applied.lock().unwrap().len(), 2, "each applied content calls once");
+        assert_eq!(
+            applied.lock().unwrap().len(),
+            2,
+            "each applied content calls once"
+        );
         assert_eq!(loop_metric("kubeclaw_loop_running", ""), 1);
         trigger.fire();
         tokio::time::timeout(Duration::from_secs(10), join)
