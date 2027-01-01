@@ -112,12 +112,7 @@ pub async fn load_catalog_and_keyring(
     }
     // docs/specs/2026-10-26-v2-egress-profiles.md: the file was loaded (and validated) by `from_env`.
     let egress_profiles = crate::egress::EgressProfilesHandle::from(config.egress_profiles.clone());
-    for w in config.egress_profiles.digest_warnings() {
-        tracing::warn!("{w}");
-    }
-    for line in config.egress_profiles.summary_lines() {
-        tracing::info!("{line}");
-    }
+    crate::egress::log_loaded(&config.egress_profiles);
     // A service named like a static catalog id would make a manifest's `credentials: [x]` ambiguous (spec section 3), and a catalog
     // entry called `s` would be shadowed by the broker's `/s/<uuid>` route. Fail closed at startup, naming the offenders; the
     // operator renames the catalog entry or runs `kubeclaw-admin service rm`.

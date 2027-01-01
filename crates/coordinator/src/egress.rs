@@ -187,6 +187,11 @@ impl EgressProfiles {
         self.profiles.is_empty()
     }
 
+    /// The number of profiles.
+    pub fn len(&self) -> usize {
+        self.profiles.len()
+    }
+
     /// The binding of tool `name`, whatever image it names (used by the registry PUT warning and `resolve`).
     pub fn binding_for(&self, tool: &str) -> Option<(&Profile, &Binding)> {
         self.profiles
@@ -248,6 +253,16 @@ impl EgressProfiles {
                 )
             })
             .collect()
+    }
+}
+
+/// Logs a loaded or reloaded file: one WARN per unpinned image, then one INFO per profile.
+pub fn log_loaded(profiles: &EgressProfiles) {
+    for w in profiles.digest_warnings() {
+        tracing::warn!("{w}");
+    }
+    for line in profiles.summary_lines() {
+        tracing::info!("{line}");
     }
 }
 

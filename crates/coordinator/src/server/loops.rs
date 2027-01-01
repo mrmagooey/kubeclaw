@@ -161,6 +161,11 @@ pub fn spawn_background_loops(
     turn_control.activity().spawn_sweeper();
     // Picks up rule edits made through another replica or directly in the database.
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
+    // Every replica re-reads the operator egress profiles file on change (kept on the admin state's handle, shared with the runner).
+    if let Some(path) = &config.egress_profiles_path {
+        let handle = wiring.admin_state.egress_profiles.clone();
+        crate::egress_reload::spawn(path.clone(), handle, crate::egress_reload::RELOAD_EVERY, shutdown.clone());
+    }
     spawn_registry_sync(wiring, shutdown);
     spawn_peer_check(wiring, shutdown);
     spawn_export_probe(wiring, shutdown);
