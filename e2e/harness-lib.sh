@@ -34,6 +34,9 @@
 #                               resolves the same default (support::ergo_tls_dir).
 #   KUBECLAW_E2E_ACME_TLS_DIR   the acme.test fixture CA, leaf and key (default ${XDG_STATE_HOME:-~/.local/state}/kubeclaw-e2e/
 #                               acme-tls, outside every checkout); shards read the fixture profile's ca.pem from here.
+#   KUBECLAW_E2E_HUBBLE         1 (default): the Cilium flow reader is part of every profile's overlay (e2e/with-hubble/*), so
+#                               policy drops are recorded as `source: cni` egress events. 0: the bare overlay; an existing reader
+#                               is removed by the next refresh (egress_cni then applies the component itself).
 #   KUBECLAW_E2E_MEMORY / KUBECLAW_E2E_CPUS  minikube --memory (MiB, default 8192) / --cpus (default 4).
 #   Host containers are only ever removed by the profile whose docker network they are attached to (cluster-down.sh), so
 #   tearing down a shard can never take the fixture profile's containers with it.
@@ -52,6 +55,9 @@ HARNESS_HOST_FIXTURES="${KUBECLAW_E2E_HOST_FIXTURES:-1}"
 HARNESS_COORDINATOR_REPLICAS="${KUBECLAW_E2E_COORDINATOR_REPLICAS:-1}"
 # The broker data plane the profile runs: rust (default or empty) or envoy (e2e/manifests-envoy; single-replica profile only).
 HARNESS_DATA_PLANE="${KUBECLAW_E2E_DATA_PLANE:-rust}"
+# Whether the Cilium flow reader (deploy/components/hubble-egress) is part of the applied overlay: 1 (default) applies
+# e2e/with-hubble/<overlay>, 0 the bare overlay and removes the reader's namespace (harness_flow_reader_up).
+HARNESS_HUBBLE="${KUBECLAW_E2E_HUBBLE:-1}"
 # The acme.test fixture CA, leaf and key (secret-backends-up.sh), mounted by acme-https-ext. Like HARNESS_ERGO_TLS_DIR it
 # lives outside every checkout, so deleting the worktree that brought the fixture profile up cannot pull it out from under
 # the running container, and a fixture-less shard reads the fixture profile's ca.pem whichever checkout it runs from.
@@ -124,6 +130,10 @@ harness_check_shard_config() {
   esac
   case "${HARNESS_DATA_PLANE}" in rust | envoy) ;; *)
     echo "REFUSING: KUBECLAW_E2E_DATA_PLANE='${HARNESS_DATA_PLANE}' must be rust or envoy." >&2
+    return 1 ;;
+  esac
+  case "${HARNESS_HUBBLE}" in 0 | 1) ;; *)
+    echo "REFUSING: KUBECLAW_E2E_HUBBLE='${HARNESS_HUBBLE}' must be 0 or 1." >&2
     return 1 ;;
   esac
   if [ "${HARNESS_DATA_PLANE}" = envoy ] && [ "${HARNESS_COORDINATOR_REPLICAS}" != 1 ]; then
@@ -389,6 +399,8 @@ harness_foreign_namespaces() {
       # The capability tests' own namespaces (EXT_NS / NS constants in e2e/tests; harness_safety pins this list): a
       # teardown deletes them asynchronously, so one can still be Terminating when the next refresh or bring-up looks.
       kubeclaw-e2e-ext | kubeclaw-e2e-proxy | kubeclaw-e2e-health) ;;
+      # The Cilium flow reader's namespace (e2e/with-hubble/*; egress_cni applies it itself when KUBECLAW_E2E_HUBBLE=0).
+      kubeclaw-flow-reader) ;;
       kubeclaw-e2e | kubeclaw-secrets | kubeclaw-secrets-external | "${NAMESPACE}") ;;
       *) echo "${ns}" ;;
     esac
@@ -720,9 +732,24 @@ harness_full_stop_on_mode_switch() {
   done
 }
 
+# The directory (under e2e/) harness_apply_overlay applies: the overlay, or its with-hubble layer (the overlay plus the flow reader)
+# unless KUBECLAW_E2E_HUBBLE=0. harness_overlay_dir stays the overlay itself (mode and shape checks key on it).
+harness_layer_dir() {
+  local overlay
+  overlay="$(harness_overlay_dir)" || return 1
+  case "${HARNESS_HUBBLE}" in
+    1) echo "with-hubble/${overlay}" ;;
+    0) echo "${overlay}" ;;
+    *)
+      echo "REFUSING: KUBECLAW_E2E_HUBBLE='${HARNESS_HUBBLE}' must be 0 or 1." >&2
+      return 1
+      ;;
+  esac
+}
+
 harness_apply_overlay() {
   local dir="${BASH_SOURCE[0]%/*}" out overlay
-  overlay="$(harness_overlay_dir)"
+  overlay="$(harness_layer_dir)" || return 1
   harness_full_stop_on_mode_switch || return 1
   echo "== applying the e2e overlay e2e/${overlay} (deploy/base + fixtures, ${HARNESS_COORDINATOR_REPLICAS} coordinator replica(s))$([ "${HARNESS_SUBNET}" = "${HARNESS_FIXTURE_SUBNET}" ] || echo ", 192.168.58.x rewritten to ${HARNESS_SUBNET_PREFIX}.x") =="
   out="$(harness_apply_kustomization "${dir}/${overlay}")"
@@ -741,6 +768,22 @@ harness_apply_overlay() {
     unset_env+=(KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-)
   fi
   kubectl set env -n "${NAMESPACE}" deployment/coordinator "${unset_env[@]}" >/dev/null
+}
+
+# The Cilium flow reader DaemonSet (deploy/components/hubble-egress, part of the applied layer unless KUBECLAW_E2E_HUBBLE=0). On:
+# waits for it to be ready on every node. Off: deletes a reader a previous run left (the bare overlay's apply removes the
+# coordinator env and the ingress peer the component added, but not the reader's own namespace).
+harness_flow_reader_up() {
+  if [ "${HARNESS_HUBBLE}" = 1 ]; then
+    echo "== waiting for the Cilium flow reader (ds/kubeclaw-flow-reader) =="
+    if ! kubectl -n kubeclaw-flow-reader rollout status ds/kubeclaw-flow-reader --timeout=240s; then
+      echo "harness_flow_reader_up: the flow reader is not ready; it mounts Cilium's hubble.sock (hostPath, type Socket), so check that Cilium runs with Hubble enabled: kubectl -n kube-system get pods -l k8s-app=cilium" >&2
+      return 1
+    fi
+  else
+    kubectl delete namespace kubeclaw-flow-reader --ignore-not-found --wait=true >/dev/null
+    kubectl -n "${NAMESPACE}" delete role,rolebinding kubeclaw-flow-reader --ignore-not-found >/dev/null
+  fi
 }
 
 # ---------- export bucket (Garage) ----------

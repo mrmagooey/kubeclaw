@@ -1855,6 +1855,7 @@ case "$name" in
       *"get configmaps,secrets -o go-template"*) if [ -f "$RS/applied" ]; then cat "$RS/versions.post"; else cat "$RS/versions.pre"; fi ;;
       *"get svc registry"*) printf 10.96.0.9 ;;
       "apply -k "*) touch "$RS/applied"; [[ "$a" == *secret-namespaces* ]] || cat "$RS/applyout" ;;
+      *"get ds kubeclaw-flow-reader "*) echo daemonset.apps/kubeclaw-flow-reader ;;
       *"get pods -l "*) sel="${a#*-l }"; sel="${sel%% *}"; cat "$RS/pods.${sel#app=}" 2>/dev/null ;;
       *"get deployment coordinator "*) cat "$RS/coordinator.mode" 2>/dev/null ;;
       "set env "*) ;;
@@ -1973,6 +1974,26 @@ fn refresh_rolls_stale_images_and_changed_overlay_config_and_never_postgres() {
     assert!(!fc.sb.log().contains("UNEXPECTED"), "{}", fc.sb.log());
     // Only differing images are streamed: every fingerprint matches here.
     assert!(stdout(&out).contains("== 0 of "), "{}", stdout(&out));
+}
+
+#[test]
+fn refresh_restarts_the_flow_reader_only_when_its_image_changed() {
+    for (pod_id, restarted) in [("docker://sha256:same-kubeclaw-flow-reader:e2e", false), ("docker://sha256:old", true)] {
+        let fc = FakeCluster::new();
+        fc.put("versions.pre", "configmap/broker-catalog=1\n");
+        fc.put("versions.post", "configmap/broker-catalog=1\n");
+        fc.put("applyout", "configmap/broker-catalog unchanged\n");
+        fc.put("pods.kubeclaw-flow-reader", &format!("{pod_id}\n"));
+        let out = fc.refresh(&[]);
+        assert!(out.status.success(), "{pod_id}: {}\n{}", stdout(&out), stderr(&out));
+        let log = fc.sb.log();
+        assert!(!log.contains("UNEXPECTED"), "{log}");
+        assert_eq!(log.contains("rollout restart ds/kubeclaw-flow-reader"), restarted, "{pod_id}\n{log}");
+        // Either way the refresh waits for the reader, after the restart.
+        assert!(log.contains("rollout status ds/kubeclaw-flow-reader"), "{log}");
+        let applied = log.find("apply -k").unwrap();
+        assert!(log.contains("with-hubble/manifests") && applied < log.find("rollout status ds/kubeclaw-flow-reader").unwrap(), "{log}");
+    }
 }
 
 #[test]
@@ -2449,4 +2470,75 @@ fn the_rust_subnet_rewrite_is_the_shells_harness_render_rewrite() {
         assert_eq!(stdout(&out), support::rewrite_fixture_subnet(text, subnet), "{subnet:?}");
     }
     assert!(support::rewrite_fixture_subnet("x 192.168.58.5", Some("192.168.60.0/24")).contains("192.168.60.5"));
+}
+
+#[test]
+fn the_flow_reader_is_part_of_every_profile_s_layer_unless_switched_off() {
+    // harness_layer_dir: the with-hubble layer by default, the bare overlay with KUBECLAW_E2E_HUBBLE=0; the Rust mapping agrees.
+    for (replicas, plane, overlay) in [
+        ("1", "rust", "manifests"),
+        ("1", "envoy", "manifests-envoy"),
+        ("2", "rust", "manifests-replicas"),
+        ("3", "rust", "manifests-ha"),
+    ] {
+        let sb = Sandbox::new();
+        for (knob, want) in [("", format!("with-hubble/{overlay}")), ("1", format!("with-hubble/{overlay}")), ("0", overlay.to_string())] {
+            let set = if knob.is_empty() { String::new() } else { format!("KUBECLAW_E2E_HUBBLE={knob}; ") };
+            let out = lib_bash(
+                &sb,
+                &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={replicas} KUBECLAW_E2E_DATA_PLANE={plane}; {set}source \"$1/harness-lib.sh\"; harness_layer_dir"),
+            );
+            assert!(out.status.success(), "{replicas} {plane} {knob:?}: {}", stderr(&out));
+            assert_eq!(stdout(&out).trim(), want, "{replicas} {plane} {knob:?}");
+            let rust = support::layer_dir_for(support::overlay_dir_for(Some(replicas), Some(plane)).unwrap(), (!knob.is_empty()).then_some(knob)).unwrap();
+            assert_eq!(rust, format!("e2e/{want}"), "{replicas} {plane} {knob:?}");
+        }
+        // Each layer exists, lists the matching overlay first and the component last, sets no `namespace:` and pins the e2e image.
+        let text = std::fs::read_to_string(e2e_root().join("with-hubble").join(overlay).join("kustomization.yaml")).unwrap();
+        assert!(text.contains(&format!("resources:\n  - ../../{overlay}\ncomponents:\n  - ../../../deploy/components/hubble-egress\n")), "{overlay}: {text}");
+        assert!(!text.lines().any(|l| l.starts_with("namespace:")), "{overlay}");
+        assert!(text.contains("newName: kubeclaw-flow-reader\n    newTag: e2e"), "{overlay}");
+    }
+    // Odd values are refused by both mappings.
+    let sb = Sandbox::new();
+    let out = lib_bash(&sb, "KUBECLAW_E2E_HUBBLE=yes; source \"$1/harness-lib.sh\"; harness_check_shard_config");
+    assert!(!out.status.success() && stderr(&out).contains("KUBECLAW_E2E_HUBBLE='yes' must be 0 or 1"), "{}", stderr(&out));
+    let out = lib_bash(&sb, "KUBECLAW_E2E_HUBBLE=yes; source \"$1/harness-lib.sh\"; harness_layer_dir");
+    assert!(!out.status.success() && stderr(&out).contains("must be 0 or 1"), "{}", stderr(&out));
+    assert!(support::layer_dir_for("e2e/manifests", Some("yes")).is_err());
+    // harness_apply_overlay applies the layer, or the bare overlay with the knob off.
+    let sb = Sandbox::new();
+    let out = lib_bash(&sb, "harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.log().contains("apply -k ") && sb.log().contains("with-hubble/manifests"), "{}", sb.log());
+    let sb = Sandbox::new();
+    let out = lib_bash(&sb, "KUBECLAW_E2E_HUBBLE=0; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!sb.log().contains("with-hubble"), "{}", sb.log());
+}
+
+#[test]
+fn the_flow_reader_namespace_counts_as_the_harness_s_own() {
+    let sb = Sandbox::new();
+    let out = sb.run("cluster-down.sh", &[("SHIM_NAMESPACES", &format!("{HARNESS_NS} kubeclaw-flow-reader"))]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.log().contains("minikube delete"), "{}", sb.log());
+}
+
+#[test]
+fn the_flow_reader_counts_as_preinstalled_only_when_the_knob_is_on_and_it_is_whole() {
+    for (knob, ds, env, want) in [
+        (None, true, true, true),
+        (Some("1"), true, true, true),
+        (Some(""), true, true, true),
+        (Some("0"), true, true, false),
+        (Some("1"), false, true, false),
+        (Some("1"), true, false, false),
+        (None, false, false, false),
+    ] {
+        assert_eq!(support::reader_preinstalled(knob, ds, env), want, "{knob:?} ds={ds} env={env}");
+    }
+    // egress_cni restores to the layered overlay when the knob is on (the reader stays), and to the bare one with the deletes when off.
+    let cni = std::fs::read_to_string(e2e_root().join("tests/egress_cni.rs")).unwrap();
+    assert!(cni.contains("layer_of(self.overlay)") && cni.contains("render(self.overlay)") && cni.contains("keep_reader"), "egress_cni restore paths");
 }

@@ -39,7 +39,8 @@
 #            tcp-echo-ext when kubeclaw-tcp-echo:e2e changed; ergo-ext / acme-https-ext with fresh TLS material when they
 #            do not serve HARNESS_ERGO_TLS_DIR / HARNESS_ACME_TLS_DIR (acme also rewrites dynamic-ca and rolls the broker;
 #            host fixtures only); the export bucket bootstrap (harness_garage_up: bucket, key, grant; idempotent, and the coordinator
-#            rolls only when the key had to be created anew).
+#            rolls only when the key had to be created anew); the Cilium flow reader (part of the applied layer e2e/with-hubble/*
+#            unless KUBECLAW_E2E_HUBBLE=0; restarted when its image changed, removed when the knob is 0).
 #   keeps    the profile, Cilium, the registry addon, every Secret (conduit-registration is random per cluster and Conduit
 #            only reads it at start, so regenerating it would break the matrix tests; broker-signing-key and the marker
 #            annotations are the tests' adoption state; dynamic-ca and the acme-tls dir match the running fixtures), the
@@ -123,7 +124,8 @@ fi
 if dry_run; then
   echo "DRY-RUN would: build the e2e images and load them into ${PROFILE}"
   echo "DRY-RUN would: push tool-http-get:e2e and tool-http-request:e2e to the registry addon"
-  echo "DRY-RUN would: kubectl apply -k e2e/$(harness_overlay_dir) and e2e/secret-namespaces"
+  echo "DRY-RUN would: kubectl apply -k e2e/$(harness_layer_dir) and e2e/secret-namespaces"
+  echo "DRY-RUN would: $([ "${HARNESS_HUBBLE}" = 1 ] && echo 'wait for the Cilium flow reader, restarting it when kubeclaw-flow-reader:e2e changed' || echo 'remove the Cilium flow reader (KUBECLAW_E2E_HUBBLE=0)')"
   echo "DRY-RUN would: roll the :e2e Deployments in ${NAMESPACE} ($([ "${RESTART_ALL}" = 1 ] && echo all || echo 'those with a changed image'))"
   echo "DRY-RUN would: bootstrap the export bucket (harness_garage_up: Garage bucket, key, grant, Secret ${HARNESS_GARAGE_SECRET})"
   [ "${RESET_DB}" = 0 ] || echo "DRY-RUN would: delete the postgres pod and secret/broker-signing-key in ${NAMESPACE}"
@@ -340,6 +342,24 @@ else
     kubectl -n "${NAMESPACE}" rollout status "deployment/${d}" --timeout="${rollout_timeout}s"
   done
 fi
+
+# The Cilium flow reader (part of the applied layer unless KUBECLAW_E2E_HUBBLE=0). It is a DaemonSet in its own namespace, so the
+# Deployment roll above does not see it: a rebuilt kubeclaw-flow-reader:e2e keeps its tag, so restart its pods when they run an
+# older image than the node's.
+if [ "${HARNESS_HUBBLE}" = 1 ] && [ -n "$(kubectl -n kubeclaw-flow-reader get ds kubeclaw-flow-reader --ignore-not-found -o name)" ]; then
+  reader_want="${NODE_ID[kubeclaw-flow-reader:e2e]:-absent}"
+  reader_stale=0
+  reader_ids="$(kubectl -n kubeclaw-flow-reader get pods -l app=kubeclaw-flow-reader -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{range .status.containerStatuses}}{{.imageID}}{{"\n"}}{{end}}{{end}}{{end}}')"
+  while IFS= read -r reader_id; do
+    [ -n "${reader_id}" ] || continue
+    [ "${reader_want}" != absent ] && [[ "${reader_id}" == *"${reader_want#sha256:}"* ]] || reader_stale=1
+  done <<<"${reader_ids}"
+  if [ "${reader_stale}" = 1 ]; then
+    echo "== kubeclaw-flow-reader: image changed =="
+    kubectl -n kubeclaw-flow-reader rollout restart ds/kubeclaw-flow-reader
+  fi
+fi
+harness_flow_reader_up || exit 1
 
 # The export bucket (harness-lib.sh harness_garage_up): after the rolls, since a rolled kubeclaw-garage pod starts with no bucket and no
 # key. A key it had to create (not import) changes the Secret under a coordinator that read the old one: roll the coordinator then.

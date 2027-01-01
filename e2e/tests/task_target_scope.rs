@@ -176,8 +176,8 @@ impl GateOverlay {
             .join("target")
             .join(&id);
         std::fs::create_dir_all(&dir)?;
-        let rel = self
-            .overlay
+        let layer = layer_of(self.overlay)?;
+        let rel = layer
             .strip_prefix("e2e/")
             .context("the profile overlay lives under e2e/")?;
         let patch = [
@@ -213,7 +213,8 @@ impl GateOverlay {
 
 impl Drop for GateOverlay {
     fn drop(&mut self) {
-        let restored = render_overlay(self.overlay)
+        let restored = layer_of(self.overlay)
+            .and_then(|l| render_overlay(&l))
             .and_then(|y| apply_rendered(&y))
             .and_then(|()| wait_coordinator());
         if let Err(e) = restored {

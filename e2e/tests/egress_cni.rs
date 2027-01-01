@@ -7,11 +7,12 @@
 // listed at `GET /admin/egress-events` with the call's turn and job, and the failed call is tagged `egress_denied` (E2) in the
 // activity view and in the persisted transcript. A call through the broker (admitted) is not tagged.
 //
-// The component is NOT part of the e2e overlay. The test renders a temporary layer ABOVE the active profile's overlay
-// (`support::profile_overlay_dir`: `e2e/manifests`, or `e2e/manifests-ha` on the HA profile; both sit at or above the layer that sets
-// `namespace:`) that lists the component last, applies it as a cluster admin, and on Drop re-applies that same overlay (the
-// coordinator env and NetworkPolicy peer go back), deletes the reader namespace and the Role/RoleBinding the component put in
-// the KubeClaw namespace, and waits for the coordinator rollout both ways.
+// The component is part of the e2e layer by default (`e2e/with-hubble/*`, `KUBECLAW_E2E_HUBBLE`): the test then only checks that the
+// reader is ready on every node and leaves the cluster alone. With `KUBECLAW_E2E_HUBBLE=0` (or a cluster applied without it) the test
+// renders a temporary layer ABOVE the active profile's overlay (`support::profile_overlay_dir`: `e2e/manifests`, or `e2e/manifests-ha`
+// on the HA profile; both sit at or above the layer that sets `namespace:`) that lists the component last, applies it as a cluster
+// admin, and on Drop re-applies that same overlay (the coordinator env and NetworkPolicy peer go back), deletes the reader namespace
+// and the Role/RoleBinding the component put in the KubeClaw namespace, and waits for the coordinator rollout both ways.
 //
 // CNI `dest` is the backend POD ip:port (DNAT precedes policy), so the test expects one of the coordinator pod IPs.
 // Reaches no host fixture, so it runs on the fixture-less profile too. Run with `-- --test-threads=1`.
@@ -88,10 +89,15 @@ fn wait_coordinator() -> Result<()> {
 /// active coordinators into one single-mode replica).
 struct ReaderComponent {
     overlay: &'static str,
+    /// The reader was already part of the cluster's layer: nothing is applied and nothing is restored.
+    preinstalled: bool,
 }
 
 impl ReaderComponent {
     fn apply(&self) -> Result<()> {
+        if self.preinstalled {
+            return self.ensure_ready();
+        }
         if kubectl(&["get", "namespace", READER_NS, "-o", "name"]).is_ok() {
             eprintln!("egress_cni: namespace {READER_NS} already exists (a crashed run?); applying over it, Drop cleans up");
         }
@@ -101,6 +107,12 @@ impl ReaderComponent {
             "the render lacks the coordinator patch"
         );
         apply_rendered(&rendered)?;
+        self.ensure_ready()?;
+        wait_coordinator()
+    }
+
+    /// The DaemonSet is ready on every node.
+    fn ensure_ready(&self) -> Result<()> {
         kubectl(&[
             "-n",
             READER_NS,
@@ -127,45 +139,58 @@ impl ReaderComponent {
             "the DaemonSet is not ready on every node: {}",
             ds["status"]
         );
-        wait_coordinator()
+        Ok(())
     }
 
     /// Every step runs whatever an earlier one did; all errors are collected.
     fn restore(&self) -> Result<()> {
+        if self.preinstalled {
+            return Ok(());
+        }
         let mut errors: Vec<String> = Vec::new();
         let mut step = |what: &str, r: Result<()>| {
             if let Err(e) = r {
                 errors.push(format!("{what}: {e:#}"));
             }
         };
-        step(
-            "delete the reader namespace",
-            kubectl(&[
-                "delete",
-                "namespace",
-                READER_NS,
-                "--ignore-not-found",
-                "--wait=true",
-            ])
-            .map(drop),
-        );
-        for kind in ["role", "rolebinding"] {
+        // The knob is on and the reader was absent: converge to the LAYERED overlay (reader kept). With the knob off: the bare
+        // overlay, and the reader's namespace, Role and RoleBinding go.
+        let keep_reader = layer_of(self.overlay).is_ok_and(|l| l != self.overlay);
+        if !keep_reader {
             step(
-                &format!("delete the {kind}"),
+                "delete the reader namespace",
                 kubectl(&[
-                    "-n",
-                    NAMESPACE,
                     "delete",
-                    kind,
-                    "kubeclaw-flow-reader",
+                    "namespace",
+                    READER_NS,
                     "--ignore-not-found",
+                    "--wait=true",
                 ])
                 .map(drop),
             );
+            for kind in ["role", "rolebinding"] {
+                step(
+                    &format!("delete the {kind}"),
+                    kubectl(&[
+                        "-n",
+                        NAMESPACE,
+                        "delete",
+                        kind,
+                        "kubeclaw-flow-reader",
+                        "--ignore-not-found",
+                    ])
+                    .map(drop),
+                );
+            }
         }
         step(
             "re-apply the profile overlay",
-            render(self.overlay).and_then(|y| apply_rendered(&y)),
+            if keep_reader {
+                layer_of(self.overlay).and_then(|l| render(&l))
+            } else {
+                render(self.overlay)
+            }
+            .and_then(|y| apply_rendered(&y)),
         );
         step("wait for the coordinator rollout", wait_coordinator());
         ensure!(errors.is_empty(), "{}", errors.join("; "));
@@ -390,6 +415,7 @@ fn a_cni_drop_is_read_from_hubble_listed_and_tags_the_failed_call() -> Result<()
     // Declared first, so it drops LAST: the adapter and port-forward below are gone before the coordinator rolls back.
     let component = ReaderComponent {
         overlay: ensure_overlay_matches_live_mode()?,
+        preinstalled: flow_reader_installed(),
     };
     let _restore = Restore;
     Restore::sweep();

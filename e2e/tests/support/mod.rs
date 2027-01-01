@@ -116,6 +116,44 @@ pub fn overlay_dir_for(replicas: Option<&str>, data_plane: Option<&str>) -> Resu
     })
 }
 
+/// The directory the harness applies for `overlay` (one of [`overlay_dir_for`]'s results; `harness_layer_dir`, pinned by harness_safety):
+/// its `with-hubble` layer (the overlay plus the Cilium flow reader) unless `hubble` is `0`. An unset or empty knob is on.
+pub fn layer_dir_for(overlay: &str, hubble: Option<&str>) -> Result<String> {
+    match hubble.filter(|v| !v.is_empty()).unwrap_or("1") {
+        "1" => Ok(overlay.replacen("e2e/", "e2e/with-hubble/", 1)),
+        "0" => Ok(overlay.to_string()),
+        other => bail!("HARNESS_BROKEN: KUBECLAW_E2E_HUBBLE={other:?} must be 0 or 1"),
+    }
+}
+
+/// [`layer_dir_for`] with the environment's `KUBECLAW_E2E_HUBBLE`: what to render when re-applying `overlay` to the live cluster, so the
+/// flow reader's coordinator env and ingress rule are not stripped by a three-way apply of the bare overlay.
+pub fn layer_of(overlay: &str) -> Result<String> {
+    layer_dir_for(overlay, std::env::var("KUBECLAW_E2E_HUBBLE").ok().as_deref())
+}
+
+/// Whether the cluster already carries a WORKING flow reader: never with `KUBECLAW_E2E_HUBBLE=0` (the old apply-and-clean path must
+/// run, so a reader left by a failed run is removed), otherwise the DaemonSet exists and the coordinator carries the reader's env.
+pub fn reader_preinstalled(hubble: Option<&str>, ds_exists: bool, coordinator_has_env: bool) -> bool {
+    hubble.filter(|v| !v.is_empty()).unwrap_or("1") != "0" && ds_exists && coordinator_has_env
+}
+
+/// [`reader_preinstalled`] read from the environment and the live cluster.
+pub fn flow_reader_installed() -> bool {
+    let ds = kubectl(&["-n", "kubeclaw-flow-reader", "get", "ds", "kubeclaw-flow-reader", "-o", "name"]).is_ok();
+    let env = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_FLOW_READER_SERVICE_ACCOUNT\")].name}",
+    ])
+    .map(|o| !o.trim().is_empty())
+    .unwrap_or(false);
+    reader_preinstalled(std::env::var("KUBECLAW_E2E_HUBBLE").ok().as_deref(), ds, env)
+}
+
 /// The probe Job the credential-position style tests run: a workload-labelled pod in the e2e namespace that mounts the minted
 /// token Secret `token_secret` at /var/run/kubeclaw (file `token`) and runs `script` under `sh -c` (curl 8.10.1, cluster DNS).
 pub fn workload_probe_job(name: &str, token_secret: &str, script: &str) -> String {
