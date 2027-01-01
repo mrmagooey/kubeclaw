@@ -1071,6 +1071,32 @@ async fn a_tool_that_declares_network_profile_is_refused_before_any_prompt_until
     assert_eq!(w.jobs.received().len(), 1, "the bound call runs");
 }
 
+/// A reload that removes the binding of a declaring tool refuses its next call before any prompt or Job (an undeclared tool would run
+/// unprofiled instead, `a_reloaded_profile_applies_to_the_next_call`).
+#[tokio::test]
+async fn a_reload_that_removes_a_declaring_tools_binding_refuses_the_next_call() {
+    let w = world(vec![
+        batch(vec![call("c1", "plain", json!({}))]),
+        done(),
+        batch(vec![call("c2", "plain", json!({}))]),
+        done(),
+    ])
+    .await;
+    declare_network(&w, "plain", false).await;
+    bind_one(&w, "plain", &tool_image("plain"), Some(false));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert_eq!(w.jobs.received().len(), 1, "bound: the call runs");
+    assert!(w.sink.last_failure_codes().is_empty());
+    w.jobs.set_egress_profiles(profiles(json!({"profiles": []})));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 3, "c2"), UNBOUND_PLAIN);
+    assert_eq!(w.sink.last_failure_codes(), ["tool_unavailable"]);
+    assert!(w.sink.prompts().is_empty(), "no prompt");
+    assert_eq!(w.jobs.received().len(), 1, "no Job for the refused call");
+}
+
 /// A declaring BACKGROUND tool with no binding creates no task row, no start and no prompt.
 #[tokio::test]
 async fn a_declaring_background_tool_without_a_binding_creates_no_task() {
