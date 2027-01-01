@@ -102,6 +102,35 @@ impl LlmProvider for Scripted {
     }
 }
 
+/// Records every request the run sends, in front of the direct-call provider (which answers the direct model in process).
+struct Tap {
+    inner: Arc<dyn LlmProvider>,
+    requests: Mutex<Vec<CompletionRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for Tap {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        self.requests.lock().unwrap().push(req.clone());
+        self.inner.complete(req).await
+    }
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+    fn supports_document(&self, mime: &str) -> bool {
+        self.inner.supports_document(mime)
+    }
+    fn supports_images_for(&self, model: &str) -> bool {
+        self.inner.supports_images_for(model)
+    }
+    fn supports_document_for(&self, model: &str, mime: &str) -> bool {
+        self.inner.supports_document_for(model, mime)
+    }
+    fn provider_label(&self) -> &str {
+        self.inner.provider_label()
+    }
+}
+
 fn text(t: &str) -> Option<Vec<StreamEvent>> {
     Some(vec![
         StreamEvent::TextDelta(t.to_string()),
@@ -133,6 +162,7 @@ struct W {
     /// The only strong reference to the starter (the admin state holds a `Weak`).
     _launcher: Arc<TurnAgentLauncher>,
     llm: Arc<Scripted>,
+    tap: Arc<Tap>,
     addr: std::net::SocketAddr,
     http: reqwest::Client,
     ann: PrincipalId,
@@ -234,10 +264,14 @@ async fn world_full(
         .unwrap();
     grant_api(&pool, &[ann, bob], setup).await;
     let llm = Scripted::new(turns);
+    // As the coordinator wires it: the direct model is answered in process, every other model by the (empty) scripted provider.
+    let tap = Arc::new(Tap {
+        inner: DirectCallProvider::wrap(llm.clone()),
+        requests: Mutex::default(),
+    });
     let mut deps = rich_deps(
         pool.clone(),
-        // As the coordinator wires it: the direct model is answered in process, every other model by the (empty) scripted provider.
-        DirectCallProvider::wrap(llm.clone()),
+        tap.clone(),
         Arc::new(FakeCapability::new(vec![], HashMap::new())),
         Arc::new(RecordingSink::default()),
     );
@@ -278,6 +312,7 @@ async fn world_full(
         deps,
         _launcher: launcher,
         llm,
+        tap,
         addr,
         http: reqwest::Client::new(),
         ann,
@@ -557,6 +592,41 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
     for absent in ["profile", "task", "model_calls", "iterations"] {
         assert!(got.body.get(absent).is_none(), "{absent}: {}", got.body);
     }
+}
+
+#[tokio::test]
+async fn a_direct_calls_requests_carry_no_calls_left_note() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    let r = call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+    execute(&w.deps).await;
+    let got = get_call(&w, &w.ann_token.clone(), id).await;
+    assert_eq!(
+        (got.body["status"].clone(), got.body["result"].clone()),
+        (json!("completed"), json!("plain-out")),
+        "{}",
+        got.body
+    );
+    // The run's two steps (the call, then its result) are requests to the in-process direct model, with a profile limit of 2: both
+    // would be inside the note's window if the note applied.
+    let reqs = w.tap.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "the call and its result");
+    for req in &reqs {
+        assert_eq!(req.model, DIRECT_MODEL);
+        let system = req.system.as_deref().unwrap_or_default();
+        assert!(
+            !system.contains("model calls with tools are left")
+                && !system.contains("the last model call in this run that can use tools"),
+            "{system}"
+        );
+    }
+    assert_eq!(
+        *w.llm.requests.lock().unwrap(),
+        0,
+        "no request passed to a real model"
+    );
 }
 
 #[tokio::test]

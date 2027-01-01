@@ -407,9 +407,9 @@ impl TurnAgentLauncher {
             }
         }
         // 4 to 7. Profile, mode and model; the API cap; the task caps (read-only); the `agent_run` quota; the tools the run may call.
-        let adm = match admit_for_api(deps, ctx, start, run_id).await? {
-            ApiAdmit::Admitted(adm) => *adm,
-            other => return Ok(Refused(api_refusal(other))),
+        let adm = match admitted(admit_for_api(deps, ctx, start, run_id).await?) {
+            Ok(adm) => adm,
+            Err(refusal) => return Ok(Refused(refusal)),
         };
         let deadline_seconds =
             anyhow::Context::context(adm.deadline, "an API admission carries its deadline")?;
@@ -611,14 +611,15 @@ impl TurnAgentLauncher {
     }
 }
 
-/// The refusal of an admission that did not admit.
-fn api_refusal(admit: ApiAdmit) -> ApiRefusal {
+/// An admission's run, or the start's refusal when it did not admit.
+fn admitted(admit: ApiAdmit) -> Result<super::AgentAdmission, ApiRefusal> {
     match admit {
-        ApiAdmit::NotAvailable | ApiAdmit::Admitted(_) => ApiRefusal::AgentNotAvailable,
-        ApiAdmit::TooManyRuns => ApiRefusal::TooManyRuns,
-        ApiAdmit::Quota(text) => ApiRefusal::Quota(text),
-        ApiAdmit::Capacity(text) => ApiRefusal::Capacity(text),
-        ApiAdmit::MaxIterationsAbove => ApiRefusal::MaxIterationsAbove,
+        ApiAdmit::Admitted(adm) => Ok(*adm),
+        ApiAdmit::NotAvailable => Err(ApiRefusal::AgentNotAvailable),
+        ApiAdmit::TooManyRuns => Err(ApiRefusal::TooManyRuns),
+        ApiAdmit::Quota(text) => Err(ApiRefusal::Quota(text)),
+        ApiAdmit::Capacity(text) => Err(ApiRefusal::Capacity(text)),
+        ApiAdmit::MaxIterationsAbove => Err(ApiRefusal::MaxIterationsAbove),
     }
 }
 

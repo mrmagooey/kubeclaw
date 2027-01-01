@@ -3217,9 +3217,12 @@ async fn a_background_start_can_lower_max_iterations() {
 #[tokio::test]
 async fn max_iterations_above_the_profile_is_a_400_and_starts_nothing() {
     let (w, h) = http_world().await;
+    bucket(&w, "agent_run", 5).await;
+    bucket(&w, "task_create", 5).await;
+    let nested_before = parent_nested_calls(&w).await;
     let mut body = bg_body();
     body["max_iterations"] = json!(11);
-    let (status, v) = h.post(&h.token(&w), None, &body).await;
+    let (status, v) = h.post(&h.token(&w), Some("k"), &body).await;
     assert_eq!(status, 400, "{v}");
     assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
     assert_eq!(
@@ -3235,6 +3238,19 @@ async fn max_iterations_above_the_profile_is_a_400_and_starts_nothing() {
         )],
         "one deny row, with the refusal's code"
     );
+    // Nothing was spent: the parent's nested-call budget and both quota buckets are untouched.
+    assert_eq!(parent_nested_calls(&w).await, nested_before);
+    assert_eq!(
+        (
+            tokens(&w, "agent_run").await,
+            tokens(&w, "task_create").await
+        ),
+        (5.0, 5.0)
+    );
+    // The key was not burned: the same key with a value within the limit starts the run.
+    body["max_iterations"] = json!(10);
+    let (status, v) = h.post(&h.token(&w), Some("k"), &body).await;
+    assert_eq!(status, 202, "{v}");
 }
 
 #[tokio::test]
