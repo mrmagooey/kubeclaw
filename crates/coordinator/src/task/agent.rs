@@ -1133,6 +1133,10 @@ mod tests {
             parent_run_id: None,
             api_key_id: None,
             api_key_name: None,
+            subject_principal: None,
+            bound_task_id: None,
+            bound_task_capability: None,
+            bound_task_external_id: None,
         }
     }
 

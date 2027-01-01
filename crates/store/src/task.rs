@@ -508,6 +508,7 @@ pub enum CreateOutcome {
     /// source = 'job' or 'agent' only: the global cap is reached; NOTHING was written (the task_create token stays spent).
     CapacityReached,
     /// `parent` set: the parent is gone, ended, of another source, capability, conversation or past its deadline; nothing was written.
+    /// Also a task-bound direct tool call whose bound task is not running (or whose subject is no longer an active human user).
     ParentNotRunning,
     /// `parent` set: fewer than `min_remaining_secs` left; nothing was written.
     ParentDeadlineTooClose,
@@ -562,7 +563,7 @@ pub async fn create_task_supervised(
     fence: Option<&crate::fence::Fence>,
     supervisor: Option<Uuid>,
 ) -> anyhow::Result<CreateOutcome> {
-    create_task_inner(pool, new, fence, supervisor, None).await
+    create_task_inner(pool, new, fence, supervisor, None, None).await
 }
 
 /// A parent-linked agent task started TOGETHER with its `pending` `agent_run` row (the capability background start): one transaction, so
@@ -581,7 +582,62 @@ pub async fn create_task_with_run(
         new.source == "agent" && new.parent.is_some() && new.id.is_some() && new.id == run.id && run.task_id == new.id,
         "a task started with its run is a parent-linked agent task whose run has the task's id"
     );
-    create_task_inner(pool, new, None, None, Some((run, owner, lease))).await
+    create_task_inner(pool, new, None, None, Some((run, owner, lease)), None).await
+}
+
+/// A task-bound direct tool call's own task started TOGETHER with its `pending` `agent_run` row, which carries the binding
+/// (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): one transaction. Under it the subject's user row and the bound task row are read
+/// `FOR SHARE` (subject active and human, task a running capability task inside its deadline) before the per-principal lock; either
+/// missing is [`CreateOutcome::ParentNotRunning`] with nothing written (the Idempotency-Key is not burned). The call's deadline is capped
+/// at the bound task's, and the INSERT's `scope_from` subselect copies the bound task's target scope and root read after that lock.
+pub async fn create_bound_task_with_run(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    run: &crate::agent_run::NewRun,
+    owner: Uuid,
+    lease: std::time::Duration,
+    bound: &crate::agent_run::BoundTask,
+) -> anyhow::Result<CreateOutcome> {
+    anyhow::ensure!(
+        new.source == "agent"
+            && new.parent.is_none()
+            && new.refuse.is_none()
+            && new.scope_from == Some(bound.task)
+            && new.id.is_some()
+            && new.id == run.id
+            && run.task_id == new.id
+            && run.started_by == crate::agent_run::StartedBy::Api,
+        "a task-bound call is an unparented API agent task that copies the bound task's scope and whose run has the task's id"
+    );
+    create_task_inner(pool, new, None, None, Some((run, owner, lease)), Some(bound)).await
+}
+
+/// The bound step of [`create_bound_task_with_run`], in the place of the parent step of the fixed lock order: `Some(deadline)` of the
+/// bound task, or `None` when the subject or the task no longer qualifies. `FOR SHARE` on the user row (stronger than a parent start's
+/// `FOR KEY SHARE`, on purpose): a concurrent disable waits for this commit, so an erase, which needs the user disabled first, always
+/// sees the call. `FOR SHARE` on the task row serializes against a concurrent target-scope Set (`FOR UPDATE` in `lock_parent`).
+async fn lock_bound(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    bound: &crate::agent_run::BoundTask,
+) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let subject = sqlx::query(
+        r#"SELECT 1 FROM "user" WHERE id = $1 AND status = 'active' AND kind = 'human' AND id <> $2 FOR SHARE"#,
+    )
+    .bind(bound.subject)
+    .bind(crate::ANONYMOUS_PRINCIPAL)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if subject.is_none() {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT deadline_at FROM task WHERE id = $1 AND principal = $2 AND source = 'capability' AND status = 'running' \
+           AND deadline_at > now() FOR SHARE",
+    )
+    .bind(bound.task)
+    .bind(bound.subject)
+    .fetch_optional(&mut **tx)
+    .await?)
 }
 
 async fn create_task_inner(
@@ -590,6 +646,7 @@ async fn create_task_inner(
     fence: Option<&crate::fence::Fence>,
     supervisor: Option<Uuid>,
     run: Option<(&crate::agent_run::NewRun, Uuid, std::time::Duration)>,
+    bound: Option<&crate::agent_run::BoundTask>,
 ) -> anyhow::Result<CreateOutcome> {
     anyhow::ensure!(
         matches!(new.source, "capability" | "job" | "agent"),
@@ -632,6 +689,12 @@ async fn create_task_inner(
         match lock_parent(&mut tx, new, link).await? {
             Ok(deadline) => parent_deadline = Some(deadline),
             Err(refused) => return Ok(refused), // the transaction rolls back on drop: nothing is written or spent
+        }
+    }
+    if let Some(bound) = bound {
+        match lock_bound(&mut tx, bound).await? {
+            Some(deadline) => parent_deadline = Some(deadline),
+            None => return Ok(CreateOutcome::ParentNotRunning), // rolled back on drop: nothing written, the key is not burned
         }
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -715,11 +778,11 @@ async fn create_task_inner(
         }
     };
     // A parent-linked start that created nothing (a replay or a taken id) must not keep the nested-call unit it spent: roll back.
-    if new.parent.is_some() && !matches!(outcome, CreateOutcome::Created(_)) {
+    if (new.parent.is_some() || bound.is_some()) && !matches!(outcome, CreateOutcome::Created(_)) {
         return Ok(outcome);
     }
     if let (Some((run, owner, lease)), CreateOutcome::Created(_)) = (run, &outcome) {
-        crate::agent_run::insert_in_tx(&mut tx, run, owner, lease).await?;
+        crate::agent_run::insert_in_tx(&mut tx, run, owner, lease, bound).await?;
     }
     // A start refused at creation is inserted already cancelled: its event is written with it.
     if let CreateOutcome::Refused { row, .. } = &outcome {
@@ -923,9 +986,14 @@ async fn scope_refusal(
     })
 }
 
-/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md). Job and capability tasks are not child rows (no `parent_task_id`).
+/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md), or any direct tool call ever bound to
+/// it (docs/specs/2027-01-01-v2-task-bound-tool-calls.md: such a call was an unscoped sibling, so a later scope would not cover every run
+/// of the task). Job and capability tasks are not child rows (no `parent_task_id`).
 async fn has_agent_child(ex: impl sqlx::PgExecutor<'_>, id: TaskId) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task WHERE parent_task_id = $1 AND source = 'agent')")
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM task WHERE parent_task_id = $1 AND source = 'agent') \
+             OR EXISTS (SELECT 1 FROM agent_run WHERE bound_task_id = $1)",
+    )
         .bind(id.0)
         .fetch_one(ex)
         .await?)
@@ -2258,6 +2326,50 @@ pub async fn task_live_and_principal_active(pool: &PgPool, id: TaskId, principal
     .bind(id.0)
     .bind(principal.0)
     .fetch_one(pool)
+    .await?)
+}
+
+/// [`task_live_and_principal_active`] of a task-bound direct tool call in ONE statement (docs/specs/2027-01-01-v2-task-bound-tool-calls.md):
+/// the call's own task is running inside its deadline and its principal is active AND, when `bound` is `Some((task, subject))`, the
+/// bound task is running inside its deadline and the subject is active. `bound = None` is exactly [`task_live_and_principal_active`].
+pub async fn bound_call_live(
+    pool: &PgPool,
+    id: TaskId,
+    principal: PrincipalId,
+    bound: Option<(uuid::Uuid, uuid::Uuid)>,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM task t JOIN "user" u ON u.id = $2 AND u.status = 'active'
+                          WHERE t.id = $1 AND t.status = 'running' AND t.deadline_at > now())
+              AND ($3::uuid IS NULL OR EXISTS (
+                   SELECT 1 FROM task b JOIN "user" s ON s.id = $4 AND s.status = 'active'
+                   WHERE b.id = $3 AND b.status = 'running' AND b.deadline_at > now()))"#,
+    )
+    .bind(id.0)
+    .bind(principal.0)
+    .bind(bound.map(|b| b.0))
+    .bind(bound.map(|b| b.1))
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The running capability task of `capability` whose external id is `external_id` (case-insensitive, as every task lookup), owned by an
+/// active human user who is not the anonymous principal: `(task, subject, deadline_at)`, or `None` for any other case (docs/specs/
+/// 2027-01-01-v2-task-bound-tool-calls.md D2 rules 2 and 3). Read-only; the start transaction re-checks under its locks.
+pub async fn bound_candidate(
+    pool: &PgPool,
+    capability: &str,
+    external_id: &str,
+) -> anyhow::Result<Option<(uuid::Uuid, uuid::Uuid, chrono::DateTime<chrono::Utc>)>> {
+    Ok(sqlx::query_as(
+        r#"SELECT t.id, t.principal, t.deadline_at FROM task t JOIN "user" u ON u.id = t.principal
+           WHERE t.source = 'capability' AND t.capability = $1 AND t.external_key = $2 AND t.status = 'running'
+             AND t.deadline_at > now() AND u.status = 'active' AND u.kind = 'human' AND u.id <> $3"#,
+    )
+    .bind(capability)
+    .bind(external_key(external_id))
+    .bind(crate::ANONYMOUS_PRINCIPAL)
+    .fetch_optional(pool)
     .await?)
 }
 
