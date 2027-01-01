@@ -2994,6 +2994,73 @@ async fn an_images_binding_warns_only_for_an_unlisted_image_and_a_reload_applies
     assert!(put["warnings"][0].as_str().expect("a warning").contains(&format!("with image '{old}'; this")), "{text}");
 }
 
+/// `network: "profile"` is stored and echoed; a PUT with no binding for the tool warns until the operator's file binds it; any other
+/// value is refused by the schema; an undeclared tool's GET carries no `network` key.
+#[tokio::test]
+async fn a_declared_network_is_stored_echoed_and_warned_until_a_binding_exists() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let handle = kubeclaw_coordinator::egress::EgressProfilesHandle::default();
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool.clone(),
+            Arc::new(catalog_with(&[])),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
+        )
+        .with_egress_profiles(handle.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, admin_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/nmap_scan");
+    let get = || async {
+        let r = client.get(url.clone()).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<serde_json::Value>().await.unwrap()
+    };
+    let mut declared = tool_json("nmap_scan", &[]);
+    declared["network"] = serde_json::json!("profile");
+    // No binding: stored, echoed, warned.
+    let (s, text) = put_json(&client, url.clone(), &token, &declared).await;
+    assert_eq!(s, 201, "{text}");
+    let put: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(put["network"], "profile", "{text}");
+    assert_eq!(
+        put["warnings"],
+        serde_json::json!(["network is profile but no egress profile binds tool 'nmap_scan'; calls will be refused until one does"]),
+        "{text}"
+    );
+    assert_eq!(get().await["network"], "profile");
+    // The operator binds it (a reload installs the file): the next PUT has no warning.
+    handle.install(Arc::new(
+        kubeclaw_coordinator::egress::EgressProfiles::parse(
+            &serde_json::json!({"profiles": [{"name": "scan", "tools": [{"name": "nmap_scan", "image": declared["image"]}]}]}).to_string(),
+        )
+        .unwrap(),
+    ));
+    let (s, text) = put_json(&client, url.clone(), &token, &declared).await;
+    assert_eq!(s, 200, "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
+    // Only "profile" is accepted.
+    let mut broker = declared.clone();
+    broker["network"] = serde_json::json!("broker");
+    let (s, text) = put_json(&client, url.clone(), &token, &broker).await;
+    assert_eq!(s, 400, "{text}");
+    // Undeclared again: GET carries no network key.
+    let (s, text) = put_json(&client, url.clone(), &token, &tool_json("nmap_scan", &[])).await;
+    assert_eq!(s, 200, "{text}");
+    assert!(get().await.get("network").is_none());
+}
+
 #[tokio::test]
 async fn a_none_to_attested_put_narrows_audits_and_warns() {
     let (pool, _c) = test_pool().await;

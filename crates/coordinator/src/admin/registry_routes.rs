@@ -447,6 +447,7 @@ pub async fn put_tool_route(
     warnings.extend(validation::egress_profile_warnings(
         &manifest.name,
         &manifest.image,
+        manifest.network,
         &state.egress_profiles.snapshot(),
     ));
     warnings.extend(validation::llm_credential_warnings("tool", &manifest.name, &manifest.credentials, &state.llm_credential_ids));
