@@ -12,7 +12,16 @@
 // is `tool-http-get` under a name only this file uses, flagged `requires_approval` by a direct UPDATE (the admin API refuses the
 // fixture's `:e2e` image) and reset by the guard.
 //
-// Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) built from this branch (migration 0100,
+// `a_task_bound_call_runs_in_the_tasks_scope_for_its_subject` (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the key's user, an
+// integration user holding `invoke task_call:echo`, binds calls to a running `echo` capability task of another user whose target scope
+// names the echo upstream only. `scope_get` (entry `echo-credentialed`, the upstream) is answered; `scope_get_other` (entry `scope-other`)
+// is refused by the broker as `out_of_scope` bound and answered unbound; the run records the task's user as its subject; a capability the
+// key's user holds no grant for is `403 task_not_permitted`, an unknown or cancelled task `404`; erasing the task's user erases the bound
+// calls. The scope tools need the catalog patch entries `echo-credentialed` and `scope-other` (as in task_target_scope.rs). The
+// per-task NetworkPolicy of a bound `network: profile` pod is not exercised here: it needs the gate overlay and Cilium, and the bound
+// call reuses the scope claim path task_target_scope.rs proves.
+//
+// Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) built from this branch (migrations 0100 and 0135,
 // `KUBECLAW_AGENT_RUN_API=true` in the e2e overlay) and `--test-threads=1`.
 mod support;
 
@@ -32,6 +41,12 @@ const ROLE: &str = "toolcall-api-caller";
 const GATED: &str = "toolcall_gated";
 const UNGRANTED: &str = "toolcall_ungranted";
 const BUDGET: Duration = Duration::from_secs(120);
+/// The task-bound case: the external ids of its fixture tasks, the two scope tools and the upstream the scope names.
+const BOUND_PREFIX: &str = "tcb-";
+const IN_SCOPE_TOOL: &str = "scope_get";
+const OTHER_TOOL: &str = "scope_get_other";
+const UPSTREAM_HOST: &str = "echo-upstream.kubeclaw-e2e.svc.cluster.local";
+const OUT_OF_SCOPE_NOTE: &str = "destination outside the task's target scope";
 
 fn op(admin: &AdminSession, args: &[&str], stdin: Option<&str>) -> Result<String> {
     let mut full = args.to_vec();
@@ -72,6 +87,11 @@ fn sweep() {
         ),
         format!("DELETE FROM task WHERE source = 'agent' AND principal IN (SELECT id FROM \"user\" WHERE username = '{USER}')"),
         format!("DELETE FROM admin_api_key WHERE user_id IN (SELECT id FROM \"user\" WHERE username = '{USER}')"),
+        format!("UPDATE \"user\" SET integration = false WHERE username = '{USER}'"),
+        format!(
+            "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:e2e', cancel_reason = 'cancelled' \
+             WHERE source = 'capability' AND capability = 'echo' AND external_id LIKE '{BOUND_PREFIX}%' AND status = 'running'"
+        ),
     ] {
         if let Err(e) = psql_scalar(&sql) {
             eprintln!("tool_call_api cleanup failed ({sql}): {e:#}");
@@ -597,6 +617,279 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     ensure!(
         model_requests()? == asked_before,
         "tool calls sent requests to the model provider"
+    );
+    Ok(())
+}
+
+/// A running `echo` capability task of `owner` with the external id `ext` and a target scope naming the echo upstream only; its id.
+fn fixture_task(owner: &str, ext: &str) -> Result<String> {
+    let id = psql_scalar(&format!(
+        "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
+            origin_turn_id, description, deadline_at) \
+         VALUES ('capability', 'echo', '{ext}', '{}', '{owner}', '{API_INSTANCE}', 'tcb', 'tcb', 'task-bound call e2e', \
+            now() + interval '1 hour') RETURNING id",
+        ext.to_ascii_lowercase()
+    ))?;
+    let scope = json!({"targets": [{"host": UPSTREAM_HOST, "ports": [8080]}]});
+    psql_scalar(&format!(
+        "UPDATE task SET target_scope = '{scope}'::jsonb, target_scope_root = id WHERE id = '{id}' RETURNING id"
+    ))?;
+    Ok(id)
+}
+
+/// Egress events of `reason` attributed to the run `run_id`.
+fn run_events(admin: &AdminSession, run_id: &str, reason: &str) -> Result<Vec<Value>> {
+    let body: Value = reqwest::blocking::Client::new()
+        .get(format!(
+            "{}/admin/egress-events?reason={reason}",
+            admin.addr
+        ))
+        .bearer_auth(&admin.token)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .context("GET /admin/egress-events")?
+        .error_for_status()?
+        .json()?;
+    Ok(body["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row["agent_run_id"] == run_id)
+        .collect())
+}
+
+#[test]
+fn a_task_bound_call_runs_in_the_tasks_scope_for_its_subject() -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = shared_ring();
+    sweep();
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    let original: Value = serde_json::from_str(&op(&admin, &["channel-instance", "get", API_INSTANCE], None).with_context(|| {
+        format!("the system channel {API_INSTANCE} does not exist: the cluster needs KUBECLAW_AGENT_RUN_API=true (cluster-refresh.sh)")
+    })?)?;
+    let guard = Guard { admin, original };
+    let admin = &guard.admin;
+
+    // ---- the integration user, its grants and the API channel's ceiling ----
+    let in_scope = format!("{IN_SCOPE_TOOL}:tool-http-get:e2e:echo-credentialed");
+    let other = format!("{OTHER_TOOL}:tool-http-get:e2e:scope-other");
+    seed_e2e_fixture_with_capability_and(
+        SEED_INSTANCE,
+        USER,
+        &["api:tool_calls", "task_call:echo"],
+        &[],
+        &[
+            "--register-tool",
+            &in_scope,
+            "--grant-tool",
+            IN_SCOPE_TOOL,
+            "--register-tool",
+            &other,
+            "--grant-tool",
+            OTHER_TOOL,
+        ],
+    )?;
+    op_file(
+        admin,
+        &["role", "put", ROLE],
+        &json!({"permissions": [
+            {"verb": "invoke", "resource": "api:tool_calls"},
+            {"verb": "invoke", "resource": "task_call:echo"},
+            {"verb": "invoke", "resource": format!("tool:{IN_SCOPE_TOOL}")},
+            {"verb": "invoke", "resource": format!("tool:{OTHER_TOOL}")},
+            {"verb": "invoke", "resource": "credential:echo-credentialed"},
+            {"verb": "invoke", "resource": "credential:scope-other"},
+        ]}),
+    )?;
+    op(
+        admin,
+        &[
+            "binding",
+            "create",
+            "--role",
+            ROLE,
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            API_INSTANCE,
+        ],
+        None,
+    )?;
+    op_file(
+        admin,
+        &["channel-instance", "put"],
+        &api_instance_body(&guard.original, Some(ROLE)),
+    )?;
+    op(admin, &["user", "set-integration", USER, "on"], None)?;
+    let key = {
+        let name = unique("toolcall-key");
+        let args = [
+            "api-key",
+            "create",
+            "--name",
+            name.as_str(),
+            "--username",
+            USER,
+            "--token",
+            admin.token.as_str(),
+        ];
+        let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;
+        ensure!(
+            ok && out.trim().starts_with("kcak_"),
+            "api-key create: {err}"
+        );
+        out.trim().to_string()
+    };
+    let cli = |args: &[&str]| -> Result<(bool, String, String)> {
+        let mut full = args.to_vec();
+        full.extend(["--api-key", key.as_str()]);
+        run_admin_cli(&admin.binary, &admin.addr, &full, None)
+    };
+    let view = |args: &[&str]| -> Result<Value> {
+        let (ok, out, err) = cli(args)?;
+        ensure!(ok, "kubeclaw-admin {args:?} failed: {err}");
+        serde_json::from_str(&out).with_context(|| format!("not JSON: {out}"))
+    };
+    let finished = |v: Value| -> Result<Value> {
+        let id = v["id"].as_str().context("call id")?.to_string();
+        let last = std::cell::RefCell::new(v.to_string());
+        wait_until(
+            &format!("tool call {id} to end"),
+            BUDGET,
+            Duration::from_millis(500),
+            || {
+                let v = view(&["tool-call", "get", &id])?;
+                *last.borrow_mut() = v.to_string();
+                Ok((v["terminal"] == true).then_some(v))
+            },
+            || last.borrow().clone(),
+        )
+    };
+    let start = |tool: &str, bound: Option<(&str, &str)>| -> Result<(bool, String, String)> {
+        let mut args = vec![
+            "tool-call",
+            "start",
+            "--tool",
+            tool,
+            "--arguments",
+            r#"{"path":"/get"}"#,
+            "--wait",
+            "25",
+        ];
+        if let Some((capability, ext)) = bound {
+            args.extend(["--bound-task-capability", capability, "--bound-task", ext]);
+        }
+        cli(&args)
+    };
+    let started = |tool: &str, bound: Option<(&str, &str)>| -> Result<Value> {
+        let (ok, out, err) = start(tool, bound)?;
+        ensure!(ok, "tool-call start {tool} {bound:?} failed: {err}");
+        finished(serde_json::from_str(&out).with_context(|| format!("not JSON: {out}"))?)
+    };
+
+    // ---- the subject and its engagement ----
+    let subject_name = unique("tcb-subject");
+    let subject = psql_scalar(&format!(
+        "INSERT INTO \"user\" (username, status) VALUES ('{subject_name}', 'active') RETURNING id"
+    ))?;
+    let ext = unique(&format!("{BOUND_PREFIX}eng"));
+    let task = fixture_task(&subject, &ext)?;
+
+    // 1. In scope: the upstream the scope names answers a bound call.
+    let inside = started(IN_SCOPE_TOOL, Some(("echo", &ext)))?;
+    ensure!(
+        inside["status"] == "completed"
+            && inside["result"]
+                .as_str()
+                .is_some_and(|r| r.contains("\"headers\"") && !r.contains(OUT_OF_SCOPE_NOTE)),
+        "the in-scope bound call is answered by the upstream: {inside}"
+    );
+    ensure!(
+        inside["bound_task"] == json!({"capability": "echo", "external_id": ext})
+            && inside["subject"] == json!({"id": subject}),
+        "the call names its task and its subject by id: {inside}"
+    );
+    let inside_id = inside["id"].as_str().unwrap_or_default().to_string();
+    ensure!(
+        psql_scalar(&format!("SELECT subject_principal::text || '/' || bound_task_id::text FROM agent_run WHERE id = '{inside_id}'"))?
+            == format!("{subject}/{task}"),
+        "the run records its subject and bound task"
+    );
+
+    // 2. Out of scope: the broker refuses the second entry for a bound call, with an egress event for the run.
+    let outside = started(OTHER_TOOL, Some(("echo", &ext)))?;
+    ensure!(
+        outside["is_error"] == true
+            && outside["result"]
+                .as_str()
+                .is_some_and(|r| r.contains(OUT_OF_SCOPE_NOTE)),
+        "the out-of-scope bound call is refused by the scope: {outside}"
+    );
+    let outside_id = outside["id"].as_str().unwrap_or_default().to_string();
+    let events = wait_until(
+        "the out_of_scope egress event of the bound call",
+        BUDGET,
+        Duration::from_millis(500),
+        || {
+            let rows = run_events(admin, &outside_id, "out_of_scope")?;
+            Ok((!rows.is_empty()).then_some(rows))
+        },
+        || format!("{:?}", run_events(admin, &outside_id, "out_of_scope")),
+    )?;
+    ensure!(
+        events.iter().all(|e| e["entry"] == "scope-other"),
+        "{events:?}"
+    );
+
+    // 3. The same call unbound is not refused: the refusal comes from the binding.
+    let unbound = started(OTHER_TOOL, None)?;
+    ensure!(
+        unbound["result"]
+            .as_str()
+            .is_some_and(|r| !r.contains(OUT_OF_SCOPE_NOTE))
+            && unbound["bound_task"].is_null(),
+        "the unbound call is not scoped: {unbound}"
+    );
+    let unbound_id = unbound["id"].as_str().unwrap_or_default().to_string();
+
+    // 4. No grant for the capability: 403; an unknown task: 404.
+    let (ok, _, err) = start(IN_SCOPE_TOOL, Some(("other", &ext)))?;
+    ensure!(
+        !ok && err.contains("task_not_permitted"),
+        "a capability without the grant: {err}"
+    );
+    let (ok, _, err) = start(IN_SCOPE_TOOL, Some(("echo", "tcb-no-such-task")))?;
+    ensure!(
+        !ok && err.contains("not_found") && err.contains("bound_task"),
+        "an unknown task: {err}"
+    );
+
+    // 5. A task that has ended binds nothing.
+    let ended_ext = unique(&format!("{BOUND_PREFIX}ended"));
+    let ended = fixture_task(&subject, &ended_ext)?;
+    psql_scalar(&format!(
+        "UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:e2e', cancel_reason = 'cancelled' \
+         WHERE id = '{ended}' RETURNING id"
+    ))?;
+    let (ok, _, err) = start(IN_SCOPE_TOOL, Some(("echo", &ended_ext)))?;
+    ensure!(!ok && err.contains("not_found"), "a cancelled task: {err}");
+
+    // 6. Erasing the subject erases the calls bound to its tasks; the key user's own call stays.
+    op(admin, &["user", "disable", &subject_name], None)?;
+    op(admin, &["user", "erase", &subject_name], None)?;
+    for id in [&inside_id, &outside_id] {
+        ensure!(
+            psql_scalar(&format!("SELECT count(*) FROM agent_run WHERE id = '{id}'"))? == "0",
+            "the bound run {id} is erased with its subject"
+        );
+        let (ok, _, _) = cli(&["tool-call", "get", id])?;
+        ensure!(!ok, "the erased call {id} is gone for the key user");
+    }
+    let still = view(&["tool-call", "get", &unbound_id])?;
+    ensure!(
+        still["id"] == unbound_id.as_str(),
+        "the key user's unbound call is kept: {still}"
     );
     Ok(())
 }
