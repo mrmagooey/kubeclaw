@@ -275,6 +275,10 @@ BROKER_PROBES = (
 # coordinator.adminClients: more NetworkPolicy peers of the admin listener's (9002) ingress rule, appended to its `from`.
 ADMIN_PEERS = "{{- with .Values.coordinator.adminClients }}\n{{- toYaml . | nindent 4 }}\n{{- end }}\n"
 
+# coordinator.extraVolumeMounts / coordinator.extraVolumes: operator files mounted into the coordinator, verbatim, after the chart's own.
+COORD_MOUNTS = "{{- with .Values.coordinator.extraVolumeMounts }}\n{{- toYaml . | nindent 8 }}\n{{- end }}\n"
+COORD_VOLUMES = "{{- with .Values.coordinator.extraVolumes }}\n{{- toYaml . | nindent 6 }}\n{{- end }}\n"
+
 
 def _row(name, pattern, repl, count, kind=None, flags=re.M):
     return {"name": name, "re": re.compile(pattern, flags), "repl": repl, "count": count, "kind": kind}
@@ -435,6 +439,21 @@ TABLE = [
         lambda m: m.group(1) + ADMIN_PEERS,
         1,
         kind="NetworkPolicy",
+    ),
+    # Coordinator mounts and volumes (only the coordinator mounts service-policy): render nothing while the values are empty.
+    _row(
+        "31 coordinator-mounts",
+        r"(        - mountPath: /etc/kubeclaw/service-policy\n          name: service-policy\n          readOnly: true\n)(?=      dnsConfig:\n)",
+        lambda m: m.group(1) + COORD_MOUNTS,
+        1,
+        kind="Deployment",
+    ),
+    _row(
+        "32 coordinator-volumes",
+        r"(          name: kubeclaw-service-policy\n          optional: true\n        name: service-policy\n)",
+        lambda m: m.group(1) + COORD_VOLUMES,
+        1,
+        kind="Deployment",
     ),
 ]
 

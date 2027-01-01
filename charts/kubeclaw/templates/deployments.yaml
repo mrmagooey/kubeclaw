@@ -445,6 +445,9 @@ spec:
         - mountPath: /etc/kubeclaw/service-policy
           name: service-policy
           readOnly: true
+{{- with .Values.coordinator.extraVolumeMounts }}
+{{- toYaml . | nindent 8 }}
+{{- end }}
       dnsConfig:
         nameservers:
         - {{ .Values.network.restrictedDnsIP }}
@@ -481,6 +484,9 @@ spec:
           name: kubeclaw-service-policy
           optional: true
         name: service-policy
+{{- with .Values.coordinator.extraVolumes }}
+{{- toYaml . | nindent 6 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment

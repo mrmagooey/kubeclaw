@@ -230,7 +230,8 @@ can be set on a chart install. A name the chart already sets on the coordinator 
 **The API server's port.** The chart lets the coordinator and the two resolvers reach the API server through two rules: a NetworkPolicy rule for TCP 443 to `network.kubeAPIServerIP` (the `kubernetes` Service address) and a CiliumNetworkPolicy rule to the entity `kube-apiserver`, which names no port. A policy is applied after the Service address is translated to the API server's own address and port (8443 on minikube, 6443 on kubeadm clusters, 443 on most managed clusters), so the entity rule is the one that admits the connection, and the port is not a chart value. A capability chart of your own that calls the Kubernetes API needs the same: egress to the API server's real address and port (`kubectl get endpointslice -l kubernetes.io/service-name=kubernetes`) or, on Cilium, `toEntities: [kube-apiserver]`. A rule for 443 to the Service address alone is not enough. The chart renders no capability workload, so it has no `dnsConfig` or `hostAliases` values for one: those are fields of the capability chart's own pod spec (author guide 5h, "The network").
 
 **Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
-(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), admin clients in other namespaces (`coordinator.adminClients`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
+(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), admin clients in other namespaces (`coordinator.adminClients`), extra coordinator volumes and mounts
+(`coordinator.extraVolumes`, `coordinator.extraVolumeMounts`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
 are not values: use your own kustomize overlay on `deploy/overlays/production` or a Helm post-renderer. **Uninstall:** `helm uninstall kubeclaw -n kubeclaw`
 leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not delete the namespace; remove them yourself when you mean to
 ([Uninstall](#uninstall)).
@@ -2473,7 +2474,9 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
    root-owned volume fails to initialise: chown the volume to 70:70 first.
 2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
 3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
-   yourself, readable by uid 65532):
+   yourself, readable by uid 65532; Helm: `coordinator.extraVolumes`, `coordinator.extraVolumeMounts` and
+   `coordinator.extraEnv`, but the probes' `scheme: HTTPS` below is not a chart value, so a chart install also needs a
+   post-renderer for it):
 
    | Variable | Meaning |
    |---|---|
@@ -6352,7 +6355,8 @@ and cluster DNS; `restricted-dns` already resolves every namespace's `*.svc.clus
 
 `http` endpoints are accepted; the identity and delegation tokens then cross the cluster in the clear (risk 212). For
 `https` endpoints, set `KUBECLAW_CAPABILITY_CA_BUNDLE` on the coordinator Deployment to the path of a PEM file of extra
-CA roots, and mount that file yourself (a Secret or ConfigMap volume). Unset, the client is exactly the one used before.
+CA roots, and mount that file yourself (a Secret or ConfigMap volume; Helm: `coordinator.extraVolumes`,
+`coordinator.extraVolumeMounts` and `coordinator.extraEnv`, see `charts/kubeclaw/README.md`). Unset, the client is exactly the one used before.
 A missing, unreadable or empty file, or one without a valid certificate, stops the coordinator at startup with an error
 naming the variable and the path. One bundle serves every capability, so any listed CA can vouch for any capability host.
 Hostname verification is always on, and the coordinator never follows a redirect from a capability.

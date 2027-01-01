@@ -79,6 +79,8 @@ cat >"$T/rows.want" <<'ROWS'
 28 exports-env
 29 exports-egress
 30 admin-client-peers
+31 coordinator-mounts
+32 coordinator-volumes
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -103,7 +105,7 @@ import glob, re, sys
 allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
-    r"|with \.Values\.coordinator\.(?:extraEnv|adminClients)|range \.|\.(?:name|value) \| quote"
+    r"|with \.Values\.coordinator\.(?:extraEnv|adminClients|extraVolumes|extraVolumeMounts)|range \.|\.(?:name|value) \| quote"
     r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
     r"|\. \| quote"
     r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.(?:envoy\.)?resources \| nindent 10"
@@ -114,7 +116,7 @@ allowed = re.compile(
     r"|required \"coordinator\.exports\.[A-Za-z0-9.]+ is required when coordinator\.exports\.enabled\" \.Values\.coordinator\.exports\.[A-Za-z0-9.]+ \| quote"
     r"|\.Values\.coordinator\.exports\.(?:credentialsSecret \| quote|egress\.port \| int|[A-Za-z]+ \| int64 \| quote)"
     r"|with \.Values\.coordinator\.exports\.(?:s3\.prefix|egress\.cidr|egress\.to)|if not \(or \.Values\.coordinator\.exports\.egress\.cidr \.Values\.coordinator\.exports\.egress\.to\)"
-    r"|fail \"coordinator\.exports\.egress\.cidr or coordinator\.exports\.egress\.to is required when coordinator\.exports\.enabled\"|toYaml \. \| nindent 4"
+    r"|fail \"coordinator\.exports\.egress\.cidr or coordinator\.exports\.egress\.to is required when coordinator\.exports\.enabled\"|toYaml \. \| nindent (?:4|6|8)"
     r"|if ne \(toString \.Values\.coordinator\.exports\.[A-Za-z]+\) \"\""
     r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
@@ -199,6 +201,8 @@ else
   render egress -f "$T/egress.yaml"; check "helm template (extraEgress only)" $?
   render adminpeers --set 'coordinator.adminClients[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=ops' \
     --set-string 'coordinator.adminClients[0].podSelector.matchLabels.kubeclaw\.io/admin-client=true'; check "helm template (coordinator.adminClients)" $?
+  printf 'coordinator:\n  extraVolumes: [{name: cap-ca, secret: {secretName: capability-ca, defaultMode: 288}}]\n  extraVolumeMounts: [{name: cap-ca, mountPath: /etc/kubeclaw/capability-ca, readOnly: true}]\n  extraEnv: [{name: KUBECLAW_CAPABILITY_CA_BUNDLE, value: /etc/kubeclaw/capability-ca/ca.pem}]\n' >"$T/extravols.yaml"
+  render extravols -f "$T/extravols.yaml"; check "helm template (coordinator.extraVolumes, extraVolumeMounts)" $?
   # the guards: each of these must FAIL the render with its message
   fails() { local name="$1" want="$2"; shift 2; if helm template kubeclaw "$C" -n kubeclaw "$@" >/dev/null 2>"$T/f-$name.err"; then bad "helm template must fail: $name"; else grep -q -- "$want" "$T/f-$name.err"; check "helm template fails: $name" $?; fi; }
   fails extraenv-reserved 'KUBECLAW_NAMESPACE is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_NAMESPACE --set coordinator.extraEnv[0].value=x
@@ -637,6 +641,19 @@ check("adminClients: the 9002 rule gains the listed peer, both selectors in ONE 
                                                       "podSelector": {"matchLabels": {"kubeclaw.io/admin-client": "true"}}}], str(admin_rule(ap)))
 check("adminClients: only coordinator-gateway-ingress differs from the default",
       set(ap) == set(d) and {k for k in d if ap[k] != d[k]} == {"NetworkPolicy/kubeclaw/coordinator-gateway-ingress"})
+
+# coordinator.extraVolumes / extraVolumeMounts
+xv = load("extravols")
+xspec = xv["Deployment/kubeclaw/coordinator"]["spec"]["template"]["spec"]
+xc = [c for c in xspec["containers"] if c["name"] == "coordinator"][0]
+check("extraVolumeMounts: the coordinator container's mounts end with the operator's mount",
+      xc["volumeMounts"][-1] == {"name": "cap-ca", "mountPath": "/etc/kubeclaw/capability-ca", "readOnly": True}, str(xc["volumeMounts"]))
+check("extraVolumes: the coordinator pod's volumes end with the operator's volume",
+      xspec["volumes"][-1] == {"name": "cap-ca", "secret": {"secretName": "capability-ca", "defaultMode": 288}}, str(xspec["volumes"]))
+check("extraVolumes: the CA bundle variable is in the coordinator env",
+      {"name": "KUBECLAW_CAPABILITY_CA_BUNDLE", "value": "/etc/kubeclaw/capability-ca/ca.pem"} in xc["env"], str(xc["env"]))
+check("extraVolumes: only the coordinator Deployment differs from the default (the broker is unchanged)",
+      set(xv) == set(d) and {k for k in d if xv[k] != d[k]} == {"Deployment/kubeclaw/coordinator"})
 
 # the README's minimal values
 mi = load("minimal")
