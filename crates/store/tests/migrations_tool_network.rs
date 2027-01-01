@@ -1,4 +1,4 @@
-//! Migration 0135 (docs/specs/2026-10-26-v2-egress-profiles.md, amendment 2027-01-01): `tool_manifest.network`, a tool's declared
+//! Migration 0134 (docs/specs/2026-10-26-v2-egress-profiles.md, amendment 2027-01-01): `tool_manifest.network`, a tool's declared
 //! need for an operator egress profile, as the registry writers store it and the readers return it.
 use kubeclaw_store::registry::{
     get_tool, list_tools, put_tool, tool_network_from_db, ToolManifest, ToolNetwork,
@@ -33,16 +33,16 @@ fn tool(network: Option<ToolNetwork>) -> ToolManifest {
 }
 
 #[tokio::test]
-async fn the_migration_file_is_0135_and_applied() {
+async fn the_migration_file_is_0134_and_applied() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let desc: Option<String> =
-        sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version = 135")
+        sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version = 134")
             .fetch_optional(&pool)
             .await
             .unwrap();
     assert_eq!(desc.as_deref(), Some("tool network"));
     assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("migrations/0135_tool_network.sql")
+        .join("migrations/0134_tool_network.sql")
         .is_file());
 }
 

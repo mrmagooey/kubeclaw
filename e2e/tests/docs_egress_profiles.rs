@@ -69,7 +69,7 @@ fn install_documents_the_file_the_policy_the_capabilities_the_update_procedure_a
             "network is profile but no egress profile binds tool '<name>'; calls will be refused until one does",
             "declares network: profile but no egress profile binds it; its calls are refused until one does",
             "or refused when the tool declares `network: \"profile\"`",
-            "`0135_tool_network.sql`",
+            "`0134_tool_network.sql`",
         ],
     );
     assert_mentions("INSTALL.md (env table)", &doc, &["| `KUBECLAW_EGRESS_PROFILES_PATH` | unset |"]);
