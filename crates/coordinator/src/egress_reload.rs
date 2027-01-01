@@ -51,7 +51,12 @@ pub struct Reloader {
 
 impl Reloader {
     pub fn new(path: PathBuf, handle: EgressProfilesHandle) -> Self {
-        Self { path, handle, last_seen: None, rejected: false }
+        Self {
+            path,
+            handle,
+            last_seen: None,
+            rejected: false,
+        }
     }
 
     /// True while the replica runs on the last valid version because the file is unreadable or invalid.
@@ -117,7 +122,12 @@ impl Reloader {
 
 /// Starts `egress_profiles_reload`: the first look is one `every` after start (the startup load just read the file); it ends on
 /// the shutdown signal. A pass is `Failed` while the file is refused, so `kubeclaw_loop_passes_total` shows it too.
-pub fn spawn(path: PathBuf, handle: EgressProfilesHandle, every: Duration, shutdown: kubeclaw_broker::shutdown::Shutdown) {
+pub fn spawn(
+    path: PathBuf,
+    handle: EgressProfilesHandle,
+    every: Duration,
+    shutdown: kubeclaw_broker::shutdown::Shutdown,
+) {
     crate::supervise::spawn_loop("egress_profiles_reload", move |loop_handle| async move {
         let mut reloader = Reloader::new(path, handle);
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -155,11 +165,17 @@ pub fn render(out: &mut String) {
     out.push_str("# HELP kubeclaw_egress_profile_reloads_total Changed egress profiles file contents this replica applied or rejected, once per distinct content.\n");
     out.push_str("# TYPE kubeclaw_egress_profile_reloads_total counter\n");
     for result in ["applied", "rejected"] {
-        out.push_str(&format!("kubeclaw_egress_profile_reloads_total{{result=\"{result}\"}} {}\n", reloads_total(result)));
+        out.push_str(&format!(
+            "kubeclaw_egress_profile_reloads_total{{result=\"{result}\"}} {}\n",
+            reloads_total(result)
+        ));
     }
     out.push_str("# HELP kubeclaw_egress_profile_file_rejected 1 while the egress profiles file is unreadable or invalid and this replica runs on the last valid version.\n");
     out.push_str("# TYPE kubeclaw_egress_profile_file_rejected gauge\n");
-    out.push_str(&format!("kubeclaw_egress_profile_file_rejected {}\n", FILE_REJECTED.load(Ordering::Relaxed)));
+    out.push_str(&format!(
+        "kubeclaw_egress_profile_file_rejected {}\n",
+        FILE_REJECTED.load(Ordering::Relaxed)
+    ));
 }
 
 #[cfg(test)]
@@ -171,7 +187,8 @@ mod tests {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn v(image: &str) -> String {
-        json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": image}]}]}).to_string()
+        json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": image}]}]})
+            .to_string()
     }
 
     fn parsed(raw: &str) -> Arc<EgressProfiles> {
@@ -183,7 +200,10 @@ mod tests {
     }
 
     fn bound(h: &EgressProfilesHandle, image: &str) -> bool {
-        matches!(h.snapshot().resolve("t", image), crate::egress::Resolution::Bound(_))
+        matches!(
+            h.snapshot().resolve("t", image),
+            crate::egress::Resolution::Bound(_)
+        )
     }
 
     /// A reloader over `dir/profiles.json` holding `v1` (as after a startup load of that file).
@@ -202,7 +222,11 @@ mod tests {
         let (path, h, mut r) = setup(dir.path(), &v("img:1"));
         let applied = reloads_total("applied");
         let first = h.snapshot();
-        assert_eq!(r.tick(), TickOutcome::Same, "the first look finds the startup content");
+        assert_eq!(
+            r.tick(),
+            TickOutcome::Same,
+            "the first look finds the startup content"
+        );
         assert!(Arc::ptr_eq(&first, &h.snapshot()), "nothing installed");
         assert_eq!(reloads_total("applied"), applied);
         std::fs::write(&path, v("img:2")).unwrap();
@@ -210,7 +234,11 @@ mod tests {
         assert!(bound(&h, "img:2") && !bound(&h, "img:1"));
         assert_eq!(reloads_total("applied"), applied + 1);
         assert_eq!(r.tick(), TickOutcome::Unchanged);
-        assert_eq!(reloads_total("applied"), applied + 1, "counted once per content, not per tick");
+        assert_eq!(
+            reloads_total("applied"),
+            applied + 1,
+            "counted once per content, not per tick"
+        );
         assert_eq!(gauge(), 0);
     }
 
@@ -223,13 +251,20 @@ mod tests {
         let rejected = reloads_total("rejected");
         std::fs::write(&path, "{\"profiles\": 3}").unwrap();
         assert_eq!(r.tick(), TickOutcome::Rejected);
-        assert!(Arc::ptr_eq(&kept, &h.snapshot()), "the last valid profiles stay installed");
+        assert!(
+            Arc::ptr_eq(&kept, &h.snapshot()),
+            "the last valid profiles stay installed"
+        );
         assert!(r.rejected());
         assert_eq!(gauge(), 1);
         assert_eq!(reloads_total("rejected"), rejected + 1);
         assert_eq!(r.tick(), TickOutcome::Unchanged);
         assert_eq!(r.tick(), TickOutcome::Unchanged);
-        assert_eq!(reloads_total("rejected"), rejected + 1, "once per distinct bad content");
+        assert_eq!(
+            reloads_total("rejected"),
+            rejected + 1,
+            "once per distinct bad content"
+        );
         assert_eq!(gauge(), 1, "still refused");
         // A second, different bad content counts again; invalid UTF-8 is a bad content too.
         std::fs::write(&path, [0xffu8, 0xfe]).unwrap();
@@ -238,9 +273,16 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(r.tick(), TickOutcome::Unreadable);
         assert_eq!(r.tick(), TickOutcome::Unreadable);
-        assert_eq!(reloads_total("rejected"), rejected + 3, "once when it becomes unreadable");
+        assert_eq!(
+            reloads_total("rejected"),
+            rejected + 3,
+            "once when it becomes unreadable"
+        );
         assert_eq!(gauge(), 1);
-        assert!(Arc::ptr_eq(&kept, &h.snapshot()), "a deleted file is not 'no profiles'");
+        assert!(
+            Arc::ptr_eq(&kept, &h.snapshot()),
+            "a deleted file is not 'no profiles'"
+        );
         std::fs::write(&path, v("img:2")).unwrap();
         assert_eq!(r.tick(), TickOutcome::Applied);
         assert!(bound(&h, "img:2"));
@@ -279,7 +321,10 @@ mod tests {
         let (path, h, mut r) = setup(dir.path(), &v("img:1"));
         let kept = h.snapshot();
         let applied = reloads_total("applied");
-        let pretty = serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&v("img:1")).unwrap()).unwrap();
+        let pretty = serde_json::to_string_pretty(
+            &serde_json::from_str::<serde_json::Value>(&v("img:1")).unwrap(),
+        )
+        .unwrap();
         std::fs::write(&path, format!("{pretty}\n\n")).unwrap();
         assert_eq!(r.tick(), TickOutcome::Same);
         assert!(Arc::ptr_eq(&kept, &h.snapshot()));
@@ -312,7 +357,10 @@ mod tests {
     fn render_has_help_type_and_both_results() {
         let mut out = String::new();
         render(&mut out);
-        for family in ["kubeclaw_egress_profile_reloads_total", "kubeclaw_egress_profile_file_rejected"] {
+        for family in [
+            "kubeclaw_egress_profile_reloads_total",
+            "kubeclaw_egress_profile_file_rejected",
+        ] {
             assert!(out.contains(&format!("# HELP {family} ")), "{out}");
             assert!(out.contains(&format!("# TYPE {family} ")), "{out}");
         }
@@ -320,6 +368,9 @@ mod tests {
         assert!(out.contains("# TYPE kubeclaw_egress_profile_file_rejected gauge"));
         assert!(out.contains("kubeclaw_egress_profile_reloads_total{result=\"applied\"} "));
         assert!(out.contains("kubeclaw_egress_profile_reloads_total{result=\"rejected\"} "));
-        assert!(!out.contains("profile=") && !out.contains("tool="), "no profile or tool label: {out}");
+        assert!(
+            !out.contains("profile=") && !out.contains("tool="),
+            "no profile or tool label: {out}"
+        );
     }
 }

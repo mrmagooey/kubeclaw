@@ -138,7 +138,9 @@ fn profile_gate(
     if entry.network != crate::jobs::SandboxNetwork::Profile {
         return Ok(None);
     }
-    let now = deps.jobs.egress_gate(&entry.job_row("/", entry.limits.timeout_seconds));
+    let now = deps
+        .jobs
+        .egress_gate(&entry.job_row("/", entry.limits.timeout_seconds));
     match admitted {
         Some(a) if *a != now => {
             let key = format!("sandbox:{}", entry.name);
@@ -181,7 +183,11 @@ pub(super) async fn dispatch(
         Ok(g) => g,
         Err(text) => return refuse("refused", failure::FailureCode::ToolUnavailable, &text),
     };
-    let fingerprint = scope::warm_fingerprint(entry.fingerprint(), scope, egress.as_ref().map(profile_posture));
+    let fingerprint = scope::warm_fingerprint(
+        entry.fingerprint(),
+        scope,
+        egress.as_ref().map(profile_posture),
+    );
     let (principal, conversation) = (ctx.principal.0, ctx.conversation.0);
     let call_timeout = Duration::from_secs(u64::from(sandbox::job_timeout_seconds(prepared)));
     let scope_task = match warm_task::scope_task(entry, ctx) {
@@ -891,10 +897,22 @@ mod dispatch_tests {
             .unwrap(),
         ));
         d.jobs = fake.clone();
-        let stale = crate::egress::EgressGate::Bound { profile: "scan".into(), requires_approval: true, posture: "x".into() };
-        let out = dispatch(&d, &ctx_for(Uuid::new_v4()), &entry, &prepared(), None, Some(&stale), &ScopeClaim::Unscoped)
-            .await
-            .unwrap();
+        let stale = crate::egress::EgressGate::Bound {
+            profile: "scan".into(),
+            requires_approval: true,
+            posture: "x".into(),
+        };
+        let out = dispatch(
+            &d,
+            &ctx_for(Uuid::new_v4()),
+            &entry,
+            &prepared(),
+            None,
+            Some(&stale),
+            &ScopeClaim::Unscoped,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.failure, Some(failure::FailureCode::ToolUnavailable));
         assert_eq!(
             out.result["content"][0]["text"],
@@ -902,7 +920,10 @@ mod dispatch_tests {
         );
         assert_eq!((fake.warm_starts(), fake.warm_execs()), (0, 0), "no pod");
         // The unchanged gate passes this check (the call then reaches the store, which this test does not have).
-        let now = crate::jobs::JobRunner::egress_gate(fake.as_ref(), &entry.job_row("/", entry.limits.timeout_seconds));
+        let now = crate::jobs::JobRunner::egress_gate(
+            fake.as_ref(),
+            &entry.job_row("/", entry.limits.timeout_seconds),
+        );
         assert_eq!(profile_gate(&d, &entry, Some(&now)), Ok(Some(now.clone())));
         assert_eq!(profile_gate(&d, &entry, None), Ok(Some(now)));
     }

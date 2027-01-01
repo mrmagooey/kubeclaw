@@ -57,7 +57,9 @@ pub(crate) fn warm_fingerprint(
     claim: &ScopeClaim,
     profile_posture: Option<&str>,
 ) -> String {
-    let Some(posture) = profile_posture else { return entry_fingerprint };
+    let Some(posture) = profile_posture else {
+        return entry_fingerprint;
+    };
     match claim {
         ScopeClaim::Scoped { root, scope } => {
             format!(
@@ -288,13 +290,35 @@ mod tests {
     fn warm_fingerprint_carries_the_profile_posture_of_a_profile_pod_only() {
         let scoped = ScopeClaim::Scoped {
             root: uuid::Uuid::from_u128(7),
-            scope: std::sync::Arc::new(kubeclaw_broker::TargetScope::parse(&serde_json::json!({"targets": [{"host": "a.example.test"}]})).unwrap()),
+            scope: std::sync::Arc::new(
+                kubeclaw_broker::TargetScope::parse(
+                    &serde_json::json!({"targets": [{"host": "a.example.test"}]}),
+                )
+                .unwrap(),
+            ),
         };
-        assert_eq!(warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, None), "fp");
-        assert_eq!(warm_fingerprint("fp".into(), &scoped, None), "fp", "a broker or none pod ignores the claim");
-        assert_eq!(warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, Some("abc")), "fp|egress:abc");
+        assert_eq!(
+            warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, None),
+            "fp"
+        );
+        assert_eq!(
+            warm_fingerprint("fp".into(), &scoped, None),
+            "fp",
+            "a broker or none pod ignores the claim"
+        );
+        assert_eq!(
+            warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, Some("abc")),
+            "fp|egress:abc"
+        );
         let s = warm_fingerprint("fp".into(), &scoped, Some("abc"));
-        assert!(s.starts_with("fp|egress:abc|scope:00000000-0000-0000-0000-000000000007:"), "{s}");
-        assert_ne!(warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, Some("abd")), "fp|egress:abc", "a new posture mismatches");
+        assert!(
+            s.starts_with("fp|egress:abc|scope:00000000-0000-0000-0000-000000000007:"),
+            "{s}"
+        );
+        assert_ne!(
+            warm_fingerprint("fp".into(), &ScopeClaim::Unscoped, Some("abd")),
+            "fp|egress:abc",
+            "a new posture mismatches"
+        );
     }
 }
