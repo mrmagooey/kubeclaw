@@ -1312,7 +1312,15 @@ async fn the_key_that_started_a_call_or_a_run_is_named_on_it_and_on_its_approval
 async fn engagement(w: &W, owner: Uuid, capability: &str, ext: &str, scope: Option<Value>) -> Uuid {
     use kubeclaw_store::task::{self, CreateOutcome, NewTask};
     let cref = format!("eng:{}", Uuid::new_v4());
-    let conv = match kubeclaw_store::conversation::create_api_conversation(&w.pool, API_CHANNEL_INSTANCE, &cref, owner).await.unwrap() {
+    let conv = match kubeclaw_store::conversation::create_api_conversation(
+        &w.pool,
+        API_CHANNEL_INSTANCE,
+        &cref,
+        owner,
+    )
+    .await
+    .unwrap()
+    {
         kubeclaw_store::conversation::ApiConversation::Created(id) => id,
         other => panic!("{other:?}"),
     };
@@ -1337,7 +1345,9 @@ async fn engagement(w: &W, owner: Uuid, capability: &str, ext: &str, scope: Opti
         budget: None,
         max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
     };
-    let CreateOutcome::Created(row) = task::create_task(&w.pool, &new).await.unwrap() else { panic!("created") };
+    let CreateOutcome::Created(row) = task::create_task(&w.pool, &new).await.unwrap() else {
+        panic!("created")
+    };
     if let Some(scope) = scope {
         sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
             .bind(row.id.0)
@@ -1350,7 +1360,13 @@ async fn engagement(w: &W, owner: Uuid, capability: &str, ext: &str, scope: Opti
 }
 
 /// `invoke task_call:<capability>`: on `user` (its own role) and/or in the API channel's ceiling role.
-async fn grant_task_call(w: &W, user: PrincipalId, capability: &str, on_user: bool, in_ceiling: bool) {
+async fn grant_task_call(
+    w: &W,
+    user: PrincipalId,
+    capability: &str,
+    on_user: bool,
+    in_ceiling: bool,
+) {
     let resource = format!("task_call:{capability}");
     if on_user {
         common::grant_role(&w.pool, "user", &user.0.to_string(), "invoke", &resource).await;
@@ -1383,7 +1399,10 @@ fn bound(tool: &str, capability: &str, ext: &str) -> Value {
 
 /// A world with a subject `sam` owning the running `echo` task `Eng-1`, ann flagged as an integration user, and (as `grants` says)
 /// `invoke task_call:echo` on ann and in the ceiling.
-async fn bound_world(grants: (bool, bool), limits: Option<kubeclaw_coordinator::turn::control::AgentRunLimits>) -> (W, PrincipalId, Uuid) {
+async fn bound_world(
+    grants: (bool, bool),
+    limits: Option<kubeclaw_coordinator::turn::control::AgentRunLimits>,
+) -> (W, PrincipalId, Uuid) {
     let w = world_limits(vec![], FULL, true, true, |s| s, limits).await;
     let sam = insert_user(&w.pool, "sam").await;
     let task = engagement(&w, sam.0, "echo", "Eng-1", None).await;
@@ -1398,19 +1417,55 @@ async fn a_bound_call_needs_the_task_call_grant() {
     let (w, _, _) = bound_world((false, false), None).await;
     let before = rows(&w).await;
     let quota = count(&w.pool, "SELECT count(*) FROM quota_bucket").await;
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await;
-    assert_eq!((r.status, r.code()), (403, Some("task_not_permitted")), "{}", r.body);
-    assert_eq!(audit(&w, "task_call:echo", "deny").await, 1, "the decision is audited");
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (403, Some("task_not_permitted")),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        audit(&w, "task_call:echo", "deny").await,
+        1,
+        "the decision is audited"
+    );
     // Granted to the user but not in the channel's ceiling: the same refusal.
     grant_task_call(&w, w.ann, "echo", true, false).await;
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await;
-    assert_eq!((r.status, r.code()), (403, Some("task_not_permitted")), "{}", r.body);
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (403, Some("task_not_permitted")),
+        "{}",
+        r.body
+    );
     assert_eq!(audit(&w, "task_call:echo", "deny").await, 2);
     assert_eq!(rows(&w).await, before, "nothing written");
-    assert_eq!(count(&w.pool, "SELECT count(*) FROM quota_bucket").await, quota, "nothing spent");
+    assert_eq!(
+        count(&w.pool, "SELECT count(*) FROM quota_bucket").await,
+        quota,
+        "nothing spent"
+    );
     // Twin: in the ceiling too.
     grant_task_call(&w, w.ann, "echo", false, true).await;
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 202, "{}", r.body);
     assert_eq!(audit(&w, "task_call:echo", "allow").await, 1);
 }
@@ -1421,17 +1476,40 @@ async fn another_users_task_needs_an_integration_user() {
     let (w, _, _) = bound_world((true, true), None).await;
     set_integration(&w, w.ann, false).await;
     let before = rows(&w).await;
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await;
-    assert_eq!((r.status, r.code()), (403, Some("task_not_permitted")), "{}", r.body);
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (403, Some("task_not_permitted")),
+        "{}",
+        r.body
+    );
     assert_eq!(rows(&w).await, before, "nothing written");
     // Her own task needs no flag.
     engagement(&w, w.ann.0, "echo", "Own-1", None).await;
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Own-1"), None).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Own-1"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 202, "{}", r.body);
     assert_eq!(r.body["subject"], json!({"id": w.ann.0}));
     // Twin: flagged, another user's task.
     set_integration(&w, w.ann, true).await;
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 202, "{}", r.body);
 }
 
@@ -1440,7 +1518,14 @@ async fn a_missing_or_ended_task_is_one_404() {
     let _s = SERIAL.lock().await;
     let (w, sam, _) = bound_world((true, true), None).await;
     let cancelled = engagement(&w, sam.0, "echo", "Gone-1", None).await;
-    kubeclaw_store::task::cancel_task_as(&w.pool, kubeclaw_store::task::TaskId(cancelled), sam, "test").await.unwrap();
+    kubeclaw_store::task::cancel_task_as(
+        &w.pool,
+        kubeclaw_store::task::TaskId(cancelled),
+        sam,
+        "test",
+    )
+    .await
+    .unwrap();
     engagement(&w, sam.0, "other", "Other-1", None).await;
     let job = engagement(&w, sam.0, "echo", "Job-1", None).await;
     sqlx::query("UPDATE task SET source = 'job', external_id = 'job:' || id, external_key = 'job:' || id WHERE id = $1")
@@ -1448,19 +1533,46 @@ async fn a_missing_or_ended_task_is_one_404() {
         .execute(&w.pool)
         .await
         .unwrap();
-    engagement(&w, kubeclaw_store::ANONYMOUS_PRINCIPAL, "echo", "Anon-1", None).await;
+    engagement(
+        &w,
+        kubeclaw_store::ANONYMOUS_PRINCIPAL,
+        "echo",
+        "Anon-1",
+        None,
+    )
+    .await;
     let before = rows(&w).await;
     let mut messages = Vec::new();
     for ext in ["No-such-1", "Gone-1", "Other-1", "Job-1", "Anon-1"] {
-        let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", ext), Some("k-404")).await;
-        assert_eq!((r.status, r.code(), r.body["field"].as_str()), (404, Some("not_found"), Some("bound_task")), "{ext}: {}", r.body);
+        let r = call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", ext),
+            Some("k-404"),
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.code(), r.body["field"].as_str()),
+            (404, Some("not_found"), Some("bound_task")),
+            "{ext}: {}",
+            r.body
+        );
         messages.push(r.body["message"].clone());
     }
-    assert!(messages.iter().all(|m| *m == messages[0]), "one text: {messages:?}");
+    assert!(
+        messages.iter().all(|m| *m == messages[0]),
+        "one text: {messages:?}"
+    );
     assert_eq!(rows(&w).await.0, before.0, "no run");
     assert_eq!(rows(&w).await.1, before.1, "no task");
     // The same key against a running task: the key was not burned.
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), Some("k-404")).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        Some("k-404"),
+    )
+    .await;
     assert_eq!(r.status, 202, "{}", r.body);
 }
 
@@ -1482,7 +1594,10 @@ async fn a_bound_call_runs_under_the_tasks_scope() {
     let id = ann_calls(&w, json!({"tool": "plain"})).await;
     execute(&w.deps).await;
     assert_eq!(status_of(&w.pool, id).await, "completed");
-    assert!(matches!(w.jobs.scopes_for("plain").last(), Some(kubeclaw_broker::ScopeClaim::Unscoped)));
+    assert!(matches!(
+        w.jobs.scopes_for("plain").last(),
+        Some(kubeclaw_broker::ScopeClaim::Unscoped)
+    ));
     assert_eq!(*w.llm.requests.lock().unwrap(), 0);
 }
 
@@ -1505,15 +1620,48 @@ async fn a_bound_call_charges_the_subject_not_the_key_user() {
         // The subject's bucket is empty: the bound call is refused, the key user's own call is not.
         let (w, sam, _) = bound_world((true, true), None).await;
         exhausted(&w, sam, kind).await;
-        let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await;
-        assert_eq!((r.status, r.code()), (429, Some("quota_exceeded")), "{kind}: {}", r.body);
-        assert_eq!(call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None).await.status, 202, "{kind}");
+        let r = call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", "Eng-1"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.code()),
+            (429, Some("quota_exceeded")),
+            "{kind}: {}",
+            r.body
+        );
+        assert_eq!(
+            call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None)
+                .await
+                .status,
+            202,
+            "{kind}"
+        );
         // Twin: the key user's bucket is empty: the bound call goes through (charged to the subject), her own call does not.
         let (w, _, _) = bound_world((true, true), None).await;
         exhausted(&w, w.ann, kind).await;
-        assert_eq!(call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await.status, 202, "{kind}");
+        assert_eq!(
+            call(
+                &w,
+                &w.ann_token.clone(),
+                bound("plain", "echo", "Eng-1"),
+                None
+            )
+            .await
+            .status,
+            202,
+            "{kind}"
+        );
         let r = call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None).await;
-        assert_eq!((r.status, r.code()), (429, Some("quota_exceeded")), "{kind}: {}", r.body);
+        assert_eq!(
+            (r.status, r.code()),
+            (429, Some("quota_exceeded")),
+            "{kind}: {}",
+            r.body
+        );
     }
 }
 
@@ -1527,11 +1675,49 @@ async fn the_api_cap_counts_a_bound_call_for_its_subject() {
     let (w, _, _) = bound_world((true, true), Some(limits)).await;
     let sue = insert_user(&w.pool, "sue").await;
     engagement(&w, sue.0, "echo", "Sue-1", None).await;
-    assert_eq!(call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await.status, 202);
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), None).await;
-    assert_eq!((r.status, r.code()), (429, Some("too_many_runs")), "{}", r.body);
-    assert_eq!(call(&w, &w.ann_token.clone(), bound("plain", "echo", "Sue-1"), None).await.status, 202, "another subject");
-    assert_eq!(call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None).await.status, 202, "the key user's own cap");
+    assert_eq!(
+        call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", "Eng-1"),
+            None
+        )
+        .await
+        .status,
+        202
+    );
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (429, Some("too_many_runs")),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", "Sue-1"),
+            None
+        )
+        .await
+        .status,
+        202,
+        "another subject"
+    );
+    assert_eq!(
+        call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None)
+            .await
+            .status,
+        202,
+        "the key user's own cap"
+    );
 }
 
 /// Parks a bound gated call and returns its id and the pending approval's id and arguments digest.
@@ -1539,7 +1725,9 @@ async fn parked_bound_call(w: &W, ext: &str) -> (Uuid, String, String) {
     let mut body = bound("reg_gated", "echo", ext);
     body["approvals"] = json!(true);
     let id = ann_calls(w, body).await;
-    tokio::time::timeout(WAIT, agent_pass(&w.deps)).await.expect("the agent pass must not hang");
+    tokio::time::timeout(WAIT, agent_pass(&w.deps))
+        .await
+        .expect("the agent pass must not hang");
     let parked = tokio::time::timeout(WAIT, async {
         loop {
             let r = get_call(w, &w.ann_token.clone(), id).await;
@@ -1552,11 +1740,12 @@ async fn parked_bound_call(w: &W, ext: &str) -> (Uuid, String, String) {
     .await
     .expect("the call never parked");
     let approval = parked["pending_approval_id"].as_str().unwrap().to_string();
-    let sha: String = sqlx::query_scalar("SELECT arguments_sha256 FROM approval_request WHERE id = $1::uuid")
-        .bind(&approval)
-        .fetch_one(&w.pool)
-        .await
-        .unwrap();
+    let sha: String =
+        sqlx::query_scalar("SELECT arguments_sha256 FROM approval_request WHERE id = $1::uuid")
+            .bind(&approval)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
     (id, approval, sha)
 }
 
@@ -1580,18 +1769,29 @@ async fn a_bound_call_stops_when_its_task_ends() {
     engagement(&w, sam.0, "echo", "Eng-2", None).await;
     let (stopped, approval, sha) = parked_bound_call(&w, "Eng-1").await;
     let (twin, twin_approval, twin_sha) = parked_bound_call(&w, "Eng-2").await;
-    kubeclaw_store::task::cancel_task_as(&w.pool, kubeclaw_store::task::TaskId(task), sam, "test").await.unwrap();
+    kubeclaw_store::task::cancel_task_as(&w.pool, kubeclaw_store::task::TaskId(task), sam, "test")
+        .await
+        .unwrap();
     approve(&w, &approval, &sha).await;
     approve(&w, &twin_approval, &twin_sha).await;
     execute(&w.deps).await;
     let ended = get_call(&w, &w.ann_token.clone(), stopped).await.body;
     assert_eq!(ended["status"], "failed", "{ended}");
     assert!(
-        ended["result"].as_str().is_some_and(|t| t.contains(kubeclaw_coordinator::task::agent::BOUND_TASK_ENDED_TEXT)),
+        ended["result"]
+            .as_str()
+            .is_some_and(|t| t.contains(kubeclaw_coordinator::task::agent::BOUND_TASK_ENDED_TEXT)),
         "{ended}"
     );
-    assert_eq!(w.jobs.job_ids_for("reg_gated").len(), 1, "only the twin's Job ran");
-    assert_eq!(get_call(&w, &w.ann_token.clone(), twin).await.body["status"], "completed");
+    assert_eq!(
+        w.jobs.job_ids_for("reg_gated").len(),
+        1,
+        "only the twin's Job ran"
+    );
+    assert_eq!(
+        get_call(&w, &w.ann_token.clone(), twin).await.body["status"],
+        "completed"
+    );
 }
 
 #[tokio::test]
@@ -1599,7 +1799,13 @@ async fn a_replay_returns_the_first_call_whatever_task_it_names() {
     let _s = SERIAL.lock().await;
     let (w, sam, _) = bound_world((true, true), None).await;
     engagement(&w, sam.0, "echo", "Eng-2", None).await;
-    let first = call(&w, &w.ann_token.clone(), bound("plain", "echo", "Eng-1"), Some("k-replay")).await;
+    let first = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        Some("k-replay"),
+    )
+    .await;
     assert_eq!(first.status, 202, "{}", first.body);
     for body in [bound("plain", "echo", "Eng-2"), json!({"tool": "plain"})] {
         let again = call(&w, &w.ann_token.clone(), body, Some("k-replay")).await;
@@ -1613,23 +1819,67 @@ async fn a_replay_returns_the_first_call_whatever_task_it_names() {
 async fn the_views_name_the_bound_task_and_the_subject() {
     let _s = SERIAL.lock().await;
     let (w, sam, _) = bound_world((true, true), None).await;
-    let r = call(&w, &w.ann_token.clone(), bound("plain", "echo", "eng-1"), None).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "eng-1"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 202, "{}", r.body);
     let want_task = json!({"capability": "echo", "external_id": "Eng-1"});
-    assert_eq!((r.body["bound_task"].clone(), r.body["subject"].clone()), (want_task.clone(), json!({"id": sam.0})));
+    assert_eq!(
+        (r.body["bound_task"].clone(), r.body["subject"].clone()),
+        (want_task.clone(), json!({"id": sam.0}))
+    );
     let id: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
     let got = get_call(&w, &w.ann_token.clone(), id).await.body;
-    assert_eq!((got["bound_task"].clone(), got["subject"].clone()), (want_task.clone(), json!({"id": sam.0})));
-    assert!(!got.to_string().contains("\"sam\""), "never the subject's username: {got}");
-    let list = send(&w, Some(&w.ann_token.clone()), Method::GET, "/v1/tool-calls", None, &[]).await.body;
-    let item = list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).unwrap().clone();
-    assert_eq!((item["bound_task"].clone(), item["subject"].clone()), (want_task, json!({"id": sam.0})));
-    let subject: Option<Uuid> = sqlx::query_scalar("SELECT subject_principal FROM agent_run WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(
+        (got["bound_task"].clone(), got["subject"].clone()),
+        (want_task.clone(), json!({"id": sam.0}))
+    );
+    assert!(
+        !got.to_string().contains("\"sam\""),
+        "never the subject's username: {got}"
+    );
+    let list = send(
+        &w,
+        Some(&w.ann_token.clone()),
+        Method::GET,
+        "/v1/tool-calls",
+        None,
+        &[],
+    )
+    .await
+    .body;
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id.to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (item["bound_task"].clone(), item["subject"].clone()),
+        (want_task, json!({"id": sam.0}))
+    );
+    let subject: Option<Uuid> =
+        sqlx::query_scalar("SELECT subject_principal FROM agent_run WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
     assert_eq!(subject, Some(sam.0));
-    let audit_row: String = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1 AND reason LIKE 'task created%'")
-        .bind(format!("task:{id}"))
-        .fetch_one(&w.pool)
-        .await
-        .unwrap();
-    assert!(audit_row.starts_with("task created (bound to task ") && audit_row.contains(&format!("subject {}", sam.0)), "{audit_row}");
+    let audit_row: String = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE resource = $1 AND reason LIKE 'task created%'",
+    )
+    .bind(format!("task:{id}"))
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(
+        audit_row.starts_with("task created (bound to task ")
+            && audit_row.contains(&format!("subject {}", sam.0)),
+        "{audit_row}"
+    );
 }

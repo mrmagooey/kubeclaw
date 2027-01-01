@@ -27,7 +27,9 @@ use super::{
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
-use kubeclaw_store::agent_run::{self, ApiRun, ApiRunState, BoundTask, NewRun, RunStatus, StartedBy};
+use kubeclaw_store::agent_run::{
+    self, ApiRun, ApiRunState, BoundTask, NewRun, RunStatus, StartedBy,
+};
 use kubeclaw_store::conversation::{self, ApiConversation, ConversationId};
 use kubeclaw_store::registry::{API_CHANNEL_INSTANCE, API_CHANNEL_TYPE};
 use kubeclaw_store::task::{self, CreateOutcome, NewTask};
@@ -48,9 +50,11 @@ pub const API_TOOL_CALLS_RESOURCE: &str = "api:tool_calls";
 /// ceiling; docs/specs/2027-01-01-v2-task-bound-tool-calls.md D2). Nothing grants it by default.
 pub const TASK_CALL_KIND: &str = "task_call";
 /// The text of the 403 `task_not_permitted`.
-pub const TASK_NOT_PERMITTED_TEXT: &str = "this account may not bind tool calls to that capability's tasks";
+pub const TASK_NOT_PERMITTED_TEXT: &str =
+    "this account may not bind tool calls to that capability's tasks";
 /// The text of the 404 `not_found` (`field: bound_task`): one text for an unknown, ended, foreign or disabled-owner task.
-pub const BOUND_TASK_NOT_FOUND_TEXT: &str = "no running task of that capability has this external id";
+pub const BOUND_TASK_NOT_FOUND_TEXT: &str =
+    "no running task of that capability has this external id";
 
 /// The text of the 403 for a start the user or the channel's ceiling does not allow.
 pub const NOT_PERMITTED_TEXT: &str = "this account may not start agent runs through the API";
@@ -123,7 +127,9 @@ pub enum ApiRefusal {
 impl ApiRefusal {
     pub fn status(&self) -> u16 {
         match self {
-            ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable | ApiRefusal::TaskNotPermitted => 403,
+            ApiRefusal::NotPermitted
+            | ApiRefusal::AgentNotAvailable
+            | ApiRefusal::TaskNotPermitted => 403,
             ApiRefusal::BoundTaskNotFound => 404,
             ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => {
                 409
@@ -526,7 +532,8 @@ impl TurnAgentLauncher {
         let created = match &bound {
             Some(b) => {
                 let (owner, lease) = (deps.background.instance_id(), deps.background.agent_lease());
-                task::create_bound_task_with_run(&deps.pool, &new_task, &new_run, owner, lease, b).await
+                task::create_bound_task_with_run(&deps.pool, &new_task, &new_run, owner, lease, b)
+                    .await
             }
             None => task::create_task_for_turn(&deps.pool, &new_task, None).await, // class X: started by an API key, no owning turn, so no fence
         };
@@ -574,7 +581,10 @@ impl TurnAgentLauncher {
         // 13. Audited like a model start; no activity tap (`report_task_started`): the origin turn `api:<id>` has no entry, and the run opens
         // its own activity entry when it executes. A bound call's row names the bound task and the subject by id only.
         let audit = match &bound {
-            Some(b) => format!("task created (bound to task {}, subject {})", b.task, b.subject),
+            Some(b) => format!(
+                "task created (bound to task {}, subject {})",
+                b.task, b.subject
+            ),
             None => "task created".to_string(),
         };
         crate::task::audit_task(&deps.pool, &row, "allow", &audit).await;
@@ -585,7 +595,8 @@ impl TurnAgentLauncher {
             Ok(Some(run)) => run,
             other => {
                 tracing::warn!(?other, run = %run_id, "reading back the run just started failed; answering from the insert's inputs");
-                ApiRun::fresh(&new_run, run_id, row.created_at, row.deadline_at).with_binding(bound.as_ref())
+                ApiRun::fresh(&new_run, run_id, row.created_at, row.deadline_at)
+                    .with_binding(bound.as_ref())
             }
         };
         Ok(ApiStartOutcome::Started(Box::new(run)))

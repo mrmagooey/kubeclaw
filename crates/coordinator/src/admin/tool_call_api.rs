@@ -442,7 +442,8 @@ mod tests {
 
     #[test]
     fn the_tool_call_start_errors_are_the_start_errors_and_the_two_binding_codes() {
-        let (shared, extra) = TOOL_CALL_START_ERRORS.split_at(super::super::agent_run_api::START_ERRORS.len());
+        let (shared, extra) =
+            TOOL_CALL_START_ERRORS.split_at(super::super::agent_run_api::START_ERRORS.len());
         assert_eq!(shared, super::super::agent_run_api::START_ERRORS);
         assert_eq!(extra, ["task_not_permitted", "invalid_bound_task"]);
     }
@@ -451,18 +452,35 @@ mod tests {
     fn a_bound_call_names_its_task_and_the_subject_id_only() {
         let unbound = call(RunStatus::Pending);
         let item = list_item(&unbound, &Value::Null);
-        assert_eq!((item["bound_task"].clone(), item["subject"].clone()), (Value::Null, Value::Null));
-        assert!(item.as_object().unwrap().contains_key("bound_task") && item.as_object().unwrap().contains_key("subject"));
+        assert_eq!(
+            (item["bound_task"].clone(), item["subject"].clone()),
+            (Value::Null, Value::Null)
+        );
+        assert!(
+            item.as_object().unwrap().contains_key("bound_task")
+                && item.as_object().unwrap().contains_key("subject")
+        );
         let subject = Uuid::new_v4();
-        let bound = call(RunStatus::Pending).with_binding(Some(&kubeclaw_store::agent_run::BoundTask {
-            task: Uuid::new_v4(),
-            subject,
-            capability: "echo".into(),
-            external_id: "Eng-1".into(),
-        }));
-        for v in [list_item(&bound, &Value::Null), fresh_view(&bound, &Value::Null)] {
-            assert_eq!(v["bound_task"], json!({"capability": "echo", "external_id": "Eng-1"}));
-            assert_eq!(v["subject"], json!({"id": subject}), "the id only, never a username");
+        let bound =
+            call(RunStatus::Pending).with_binding(Some(&kubeclaw_store::agent_run::BoundTask {
+                task: Uuid::new_v4(),
+                subject,
+                capability: "echo".into(),
+                external_id: "Eng-1".into(),
+            }));
+        for v in [
+            list_item(&bound, &Value::Null),
+            fresh_view(&bound, &Value::Null),
+        ] {
+            assert_eq!(
+                v["bound_task"],
+                json!({"capability": "echo", "external_id": "Eng-1"})
+            );
+            assert_eq!(
+                v["subject"],
+                json!({"id": subject}),
+                "the id only, never a username"
+            );
         }
     }
 

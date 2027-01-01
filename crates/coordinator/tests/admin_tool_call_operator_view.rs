@@ -356,8 +356,17 @@ async fn an_operator_sees_the_bound_task_and_the_subject_of_a_bound_call() {
     let (status, v, text) = call(&aw, "GET", &root, "/admin/agent-runs?user=kim").await;
     assert_eq!(status, 200, "{text}");
     let items = v["items"].as_array().unwrap();
-    let find = |id: Uuid| items.iter().find(|i| i["id"] == id.to_string()).unwrap().clone();
+    let find = |id: Uuid| {
+        items
+            .iter()
+            .find(|i| i["id"] == id.to_string())
+            .unwrap()
+            .clone()
+    };
     assert_eq!(find(bound)["subject"]["username"], "sam");
     let plain = find(unbound);
-    assert_eq!((plain["bound_task"].clone(), plain["subject"].clone()), (Value::Null, Value::Null));
+    assert_eq!(
+        (plain["bound_task"].clone(), plain["subject"].clone()),
+        (Value::Null, Value::Null)
+    );
 }

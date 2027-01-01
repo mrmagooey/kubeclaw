@@ -8,12 +8,15 @@ use uuid::Uuid;
 #[tokio::test]
 async fn the_migration_file_is_0135_and_applied() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
-    let desc: Option<String> = sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version = 135")
-        .fetch_optional(&pool)
-        .await
-        .unwrap();
+    let desc: Option<String> =
+        sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version = 135")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
     assert_eq!(desc.as_deref(), Some("tool call binding"));
-    assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/0135_tool_call_binding.sql").is_file());
+    assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations/0135_tool_call_binding.sql")
+        .is_file());
 }
 
 /// A raw run row with the given binding columns and `started_by`.
@@ -62,8 +65,17 @@ async fn the_check_refuses_partial_bindings_and_a_binding_on_a_non_api_row() {
     let key = insert_user(&pool, "key", None, "active").await;
     let subject = insert_user(&pool, "subject", None, "active").await;
     let task = Uuid::new_v4();
-    insert(&pool, key, "api", (None, None, None, None)).await.unwrap();
-    insert(&pool, key, "api", (Some(subject), Some(task), Some("echo"), Some("E-1"))).await.unwrap();
+    insert(&pool, key, "api", (None, None, None, None))
+        .await
+        .unwrap();
+    insert(
+        &pool,
+        key,
+        "api",
+        (Some(subject), Some(task), Some("echo"), Some("E-1")),
+    )
+    .await
+    .unwrap();
     for partial in [
         (Some(subject), None, None, None),
         (None, Some(task), Some("echo"), Some("E-1")),
@@ -74,7 +86,14 @@ async fn the_check_refuses_partial_bindings_and_a_binding_on_a_non_api_row() {
         assert!(is_check(&err), "{partial:?}: {err}");
     }
     for by in ["model", "capability"] {
-        let err = insert(&pool, key, by, (Some(subject), Some(task), Some("echo"), Some("E-1"))).await.unwrap_err();
+        let err = insert(
+            &pool,
+            key,
+            by,
+            (Some(subject), Some(task), Some("echo"), Some("E-1")),
+        )
+        .await
+        .unwrap_err();
         assert!(is_check(&err), "{by}: {err}");
     }
 }
@@ -83,11 +102,15 @@ async fn the_check_refuses_partial_bindings_and_a_binding_on_a_non_api_row() {
 async fn the_binding_indexes_exist() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     for name in ["agent_run_subject_idx", "agent_run_bound_task_idx"] {
-        let def: Option<String> = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = $1")
-            .bind(name)
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
-        assert!(def.as_deref().is_some_and(|d| d.contains("WHERE")), "{name}: {def:?}");
+        let def: Option<String> =
+            sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = $1")
+                .bind(name)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert!(
+            def.as_deref().is_some_and(|d| d.contains("WHERE")),
+            "{name}: {def:?}"
+        );
     }
 }

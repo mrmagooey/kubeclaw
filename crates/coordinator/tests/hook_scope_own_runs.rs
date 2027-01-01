@@ -928,7 +928,9 @@ async fn tool_call_api_calls_nothing() {
     let r = reqwest::Client::new()
         .post(format!("http://{addr}/v1/tool-calls"))
         .bearer_auth(&token)
-        .json(&json!({"tool": "plain", "bound_task": {"capability": "echo", "external_id": "Eng-1"}}))
+        .json(
+            &json!({"tool": "plain", "bound_task": {"capability": "echo", "external_id": "Eng-1"}}),
+        )
         .send()
         .await
         .unwrap();

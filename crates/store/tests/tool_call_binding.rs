@@ -32,8 +32,17 @@ async fn world() -> World {
     insert_channel(&pool, "chan-1", "none").await;
     let key = insert_user(&pool, "integration", None, "active").await;
     let subject = insert_user(&pool, "subject", None, "active").await;
-    let conv = load_or_create_conversation(&pool, "chan-1", "c1").await.unwrap().0;
-    World { pool, _g: g, key, subject, conv }
+    let conv = load_or_create_conversation(&pool, "chan-1", "c1")
+        .await
+        .unwrap()
+        .0;
+    World {
+        pool,
+        _g: g,
+        key,
+        subject,
+        conv,
+    }
 }
 
 fn scope() -> Value {
@@ -41,7 +50,13 @@ fn scope() -> Value {
 }
 
 /// A running capability task of `capability` for `owner` in `w.conv` (optionally of another source via SQL afterwards).
-async fn capability_task(w: &World, owner: Uuid, capability: &str, ext: &str, deadline_seconds: u64) -> TaskRow {
+async fn capability_task(
+    w: &World,
+    owner: Uuid,
+    capability: &str,
+    ext: &str,
+    deadline_seconds: u64,
+) -> TaskRow {
     let nt = NewTask {
         chain_depth: 0,
         source: "capability",
@@ -79,14 +94,32 @@ async fn set_scope(w: &World, id: Uuid) {
 }
 
 fn binding(t: &TaskRow) -> BoundTask {
-    BoundTask { task: t.id.0, subject: t.principal.0, capability: t.capability.clone(), external_id: t.external_id.clone() }
+    BoundTask {
+        task: t.id.0,
+        subject: t.principal.0,
+        capability: t.capability.clone(),
+        external_id: t.external_id.clone(),
+    }
 }
 
 /// A bound start of `run_id` by `w.key` for `bound`, as the coordinator's start makes it: its own API conversation, its own agent task
 /// with `scope_from = bound task`, and the pending API run carrying the binding.
-async fn bound_start(w: &World, run_id: Uuid, bound: &BoundTask, deadline_seconds: u64) -> CreateOutcome {
+async fn bound_start(
+    w: &World,
+    run_id: Uuid,
+    bound: &BoundTask,
+    deadline_seconds: u64,
+) -> CreateOutcome {
     let conversation_ref = format!("run:{run_id}");
-    let conv = match conversation::create_api_conversation(&w.pool, API_CHANNEL_INSTANCE, &conversation_ref, w.key).await.unwrap() {
+    let conv = match conversation::create_api_conversation(
+        &w.pool,
+        API_CHANNEL_INSTANCE,
+        &conversation_ref,
+        w.key,
+    )
+    .await
+    .unwrap()
+    {
         ApiConversation::Created(id) | ApiConversation::Existing(id) => id,
         ApiConversation::PrincipalInactive => panic!("the key user is active"),
     };
@@ -113,7 +146,9 @@ async fn bound_start(w: &World, run_id: Uuid, bound: &BoundTask, deadline_second
         max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
     };
     let run = api_run(w.key, run_id, conv, &conversation_ref);
-    task::create_bound_task_with_run(&w.pool, &new, &run, OWNER, LEASE, bound).await.unwrap()
+    task::create_bound_task_with_run(&w.pool, &new, &run, OWNER, LEASE, bound)
+        .await
+        .unwrap()
 }
 
 fn api_run(principal: Uuid, id: Uuid, conv: Uuid, conversation_ref: &str) -> NewRun {
@@ -148,7 +183,15 @@ fn api_run(principal: Uuid, id: Uuid, conv: Uuid, conversation_ref: &str) -> New
 async fn unbound_run(w: &World, principal: Uuid) -> Uuid {
     let id = Uuid::new_v4();
     let conversation_ref = format!("run:{id}");
-    let conv = match conversation::create_api_conversation(&w.pool, API_CHANNEL_INSTANCE, &conversation_ref, principal).await.unwrap() {
+    let conv = match conversation::create_api_conversation(
+        &w.pool,
+        API_CHANNEL_INSTANCE,
+        &conversation_ref,
+        principal,
+    )
+    .await
+    .unwrap()
+    {
         ApiConversation::Created(id) | ApiConversation::Existing(id) => id,
         ApiConversation::PrincipalInactive => panic!("active"),
     };
@@ -174,8 +217,19 @@ async fn unbound_run(w: &World, principal: Uuid) -> Uuid {
         budget: None,
         max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
     };
-    assert!(matches!(task::create_task(&w.pool, &new).await.unwrap(), CreateOutcome::Created(_)));
-    agent_run::insert(&w.pool, &api_run(principal, id, conv, &conversation_ref), OWNER, LEASE, None).await.unwrap();
+    assert!(matches!(
+        task::create_task(&w.pool, &new).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    agent_run::insert(
+        &w.pool,
+        &api_run(principal, id, conv, &conversation_ref),
+        OWNER,
+        LEASE,
+        None,
+    )
+    .await
+    .unwrap();
     id
 }
 
@@ -198,32 +252,57 @@ async fn a_bound_call_copies_the_tasks_scope_and_root_and_records_the_subject() 
     let run_id = Uuid::new_v4();
     // Asks for more time than the bound task has left: capped at the task's deadline.
     let call = created(bound_start(&w, run_id, &binding(&t), 3600).await);
-    let (scope, root, parent): (Option<Value>, Option<Uuid>, Option<Uuid>) =
-        sqlx::query_as("SELECT target_scope, target_scope_root, parent_task_id FROM task WHERE id = $1")
-            .bind(call.id.0)
-            .fetch_one(&w.pool)
-            .await
-            .unwrap();
+    let (scope, root, parent): (Option<Value>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT target_scope, target_scope_root, parent_task_id FROM task WHERE id = $1",
+    )
+    .bind(call.id.0)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
     assert_eq!(scope, Some(scope_json_as_stored(&w, t.id.0).await));
     assert_eq!(root, Some(t.id.0));
     assert_eq!(parent, None, "a bound call is not a child of the task");
     assert_eq!(call.principal.0, w.key, "the call stays the key user's");
-    let bound_deadline = task::get_task(&w.pool, t.id).await.unwrap().unwrap().deadline_at;
-    assert!(call.deadline_at <= bound_deadline, "the call never outlives its task");
-    let run = agent_run::get_api_run(&w.pool, run_id, w.key).await.unwrap().unwrap().row;
+    let bound_deadline = task::get_task(&w.pool, t.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .deadline_at;
+    assert!(
+        call.deadline_at <= bound_deadline,
+        "the call never outlives its task"
+    );
+    let run = agent_run::get_api_run(&w.pool, run_id, w.key)
+        .await
+        .unwrap()
+        .unwrap()
+        .row;
     assert_eq!(run.subject_principal, Some(w.subject));
     assert_eq!(run.bound_task_id, Some(t.id.0));
     assert_eq!(run.bound_task_capability.as_deref(), Some("echo"));
     assert_eq!(run.bound_task_external_id.as_deref(), Some("Eng-1"));
     assert_eq!(run.binding(), Some((t.id.0, w.subject)));
     // Candidate lookup: case-insensitive, of that capability only.
-    let found = task::bound_candidate(&w.pool, "echo", "eng-1").await.unwrap();
-    assert_eq!(found, Some((t.id.0, w.subject, "Eng-1".to_string())), "matched case-insensitively, the stored spelling returned");
-    assert!(task::bound_candidate(&w.pool, "other", "Eng-1").await.unwrap().is_none());
+    let found = task::bound_candidate(&w.pool, "echo", "eng-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        Some((t.id.0, w.subject, "Eng-1".to_string())),
+        "matched case-insensitively, the stored spelling returned"
+    );
+    assert!(task::bound_candidate(&w.pool, "other", "Eng-1")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 async fn scope_json_as_stored(w: &World, id: Uuid) -> Value {
-    sqlx::query_scalar("SELECT target_scope FROM task WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap()
+    sqlx::query_scalar("SELECT target_scope FROM task WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -231,7 +310,10 @@ async fn an_unscoped_bound_task_gives_an_unscoped_call() {
     let w = world().await;
     let t = capability_task(&w, w.subject, "echo", "Eng-2", 600).await;
     let call = created(bound_start(&w, Uuid::new_v4(), &binding(&t), 60).await);
-    assert!(task::target_scope_of(&w.pool, call.id).await.unwrap().is_none());
+    assert!(task::target_scope_of(&w.pool, call.id)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 async fn rows(w: &World) -> (i64, i64) {
@@ -254,10 +336,17 @@ async fn a_bound_start_on_an_ended_or_foreign_task_writes_nothing() {
     for (i, (what, sql)) in cases.iter().enumerate() {
         let owner = insert_user(&w.pool, &format!("s{i}"), None, "active").await;
         let t = capability_task(&w, owner, "echo", &format!("E-{i}"), 600).await;
-        sqlx::query(sql).bind(t.id.0).execute(&w.pool).await.unwrap();
+        sqlx::query(sql)
+            .bind(t.id.0)
+            .execute(&w.pool)
+            .await
+            .unwrap();
         let before = rows(&w).await;
         let out = bound_start(&w, run_id, &binding(&t), 60).await;
-        assert!(matches!(out, CreateOutcome::ParentNotRunning), "{what}: {out:?}");
+        assert!(
+            matches!(out, CreateOutcome::ParentNotRunning),
+            "{what}: {out:?}"
+        );
         assert_eq!(rows(&w).await, before, "{what}: nothing written");
     }
     // The same run id (an idempotency key) against a running task: created, so the key was not burned.
@@ -287,10 +376,20 @@ async fn a_bound_call_makes_a_later_scope_too_late() {
             scope: ScopeStart::Set(&s),
         };
         let (pool, subject, conv) = (w.pool.clone(), w.subject, w.conv);
-        async move { task::precheck_parent(&pool, PrincipalId(subject), conv, "chan-1", "c1", &link).await.unwrap() }
+        async move {
+            task::precheck_parent(&pool, PrincipalId(subject), conv, "chan-1", "c1", &link)
+                .await
+                .unwrap()
+        }
     };
-    assert!(matches!(check(&bound).await, Err(CreateOutcome::TargetScopeTooLate)));
-    assert!(check(&twin).await.is_ok(), "no bound call: the scope may still be set");
+    assert!(matches!(
+        check(&bound).await,
+        Err(CreateOutcome::TargetScopeTooLate)
+    ));
+    assert!(
+        check(&twin).await.is_ok(),
+        "no bound call: the scope may still be set"
+    );
 }
 
 #[tokio::test]
@@ -304,8 +403,18 @@ async fn the_api_cap_counts_a_bound_call_for_its_subject() {
         created(bound_start(&w, Uuid::new_v4(), &binding(&t), 60).await);
     }
     unbound_run(&w, w.subject).await;
-    assert_eq!(agent_run::count_active_api_runs(&w.pool, w.key).await.unwrap(), 2);
-    assert_eq!(agent_run::count_active_api_runs(&w.pool, w.subject).await.unwrap(), 4);
+    assert_eq!(
+        agent_run::count_active_api_runs(&w.pool, w.key)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        agent_run::count_active_api_runs(&w.pool, w.subject)
+            .await
+            .unwrap(),
+        4
+    );
 }
 
 #[tokio::test]
@@ -317,32 +426,50 @@ async fn a_bound_calls_watch_query_fails_when_the_task_or_subject_stops() {
     let live = |b: Option<(Uuid, Uuid)>, id: Uuid| {
         let pool = w.pool.clone();
         let key = w.key;
-        async move { task::bound_call_live(&pool, TaskId(id), PrincipalId(key), b).await.unwrap() }
+        async move {
+            task::bound_call_live(&pool, TaskId(id), PrincipalId(key), b)
+                .await
+                .unwrap()
+        }
     };
     let b = Some((t.id.0, w.subject));
     assert!(live(b, call.id.0).await);
     assert!(live(None, plain).await);
-    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.subject).execute(&w.pool).await.unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.subject)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     assert!(!live(b, call.id.0).await, "subject disabled");
-    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#).bind(w.subject).execute(&w.pool).await.unwrap();
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(w.subject)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     assert!(live(b, call.id.0).await);
-    task::cancel_task_as(&w.pool, t.id, PrincipalId(w.subject), "test").await.unwrap();
+    task::cancel_task_as(&w.pool, t.id, PrincipalId(w.subject), "test")
+        .await
+        .unwrap();
     assert!(!live(b, call.id.0).await, "bound task cancelled");
     assert!(live(None, plain).await, "an unbound row is unaffected");
     assert_eq!(
         live(None, call.id.0).await,
-        task::task_live_and_principal_active(&w.pool, call.id, PrincipalId(w.key)).await.unwrap()
+        task::task_live_and_principal_active(&w.pool, call.id, PrincipalId(w.key))
+            .await
+            .unwrap()
     );
 }
 
 async fn bound_egress(w: &World, run: Uuid, job: Uuid, principal: Uuid) {
-    sqlx::query("INSERT INTO egress_workload (job_id, principal, agent_run_id) VALUES ($1, $2, $3)")
-        .bind(job)
-        .bind(principal)
-        .bind(run)
-        .execute(&w.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO egress_workload (job_id, principal, agent_run_id) VALUES ($1, $2, $3)",
+    )
+    .bind(job)
+    .bind(principal)
+    .bind(run)
+    .execute(&w.pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO egress_event (source, scope, entry, dest, reason, count, principal, job_id, agent_run_id, first_seen, last_seen) \
          VALUES ('broker', $1, 'e', 'd:443', 'out_of_scope', 1, $2, $3, $4, now(), now())",
@@ -366,14 +493,17 @@ async fn erase_runs_of_subject_deletes_only_the_bound_calls_rows() {
     bound_egress(&w, bound_run, Uuid::new_v4(), w.key).await;
     bound_egress(&w, plain, Uuid::new_v4(), w.key).await;
     let mut tx = w.pool.begin().await.unwrap();
-    let removed = kubeclaw_store::egress::erase_runs_of_subject(&mut tx, w.subject).await.unwrap();
+    let removed = kubeclaw_store::egress::erase_runs_of_subject(&mut tx, w.subject)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(removed, 2);
-    let left: Vec<Option<Uuid>> =
-        sqlx::query_scalar("SELECT agent_run_id FROM egress_event UNION ALL SELECT agent_run_id FROM egress_workload")
-            .fetch_all(&w.pool)
-            .await
-            .unwrap();
+    let left: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT agent_run_id FROM egress_event UNION ALL SELECT agent_run_id FROM egress_workload",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
     assert_eq!(left, vec![Some(plain), Some(plain)]);
 }
 
@@ -386,13 +516,32 @@ async fn a_bound_calls_conversation_is_erasable_for_its_subject() {
     let plain = unbound_run(&w, w.key).await;
     let conv_of = |id: Uuid| {
         let pool = w.pool.clone();
-        async move { sqlx::query_scalar::<_, Uuid>("SELECT conversation_id FROM agent_run WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+        async move {
+            sqlx::query_scalar::<_, Uuid>("SELECT conversation_id FROM agent_run WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
     };
     let (bound_conv, plain_conv) = (conv_of(run_id).await, conv_of(plain).await);
-    let ids = conversation::erasable_conversation_ids(&w.pool, w.subject, None).await.unwrap();
-    assert!(ids.contains(&bound_conv) && !ids.contains(&plain_conv), "{ids:?}");
-    assert!(conversation::still_erasable(&w.pool, w.subject, bound_conv, None).await.unwrap());
-    assert!(!conversation::still_erasable(&w.pool, w.subject, plain_conv, None).await.unwrap());
+    let ids = conversation::erasable_conversation_ids(&w.pool, w.subject, None)
+        .await
+        .unwrap();
+    assert!(
+        ids.contains(&bound_conv) && !ids.contains(&plain_conv),
+        "{ids:?}"
+    );
+    assert!(
+        conversation::still_erasable(&w.pool, w.subject, bound_conv, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !conversation::still_erasable(&w.pool, w.subject, plain_conv, None)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -403,15 +552,49 @@ async fn erasing_the_subject_removes_its_bound_runs_and_scrubs_their_tasks() {
     let call = created(bound_start(&w, run_id, &binding(&t), 60).await);
     let plain = unbound_run(&w, w.key).await;
     bound_egress(&w, run_id, Uuid::new_v4(), w.key).await;
-    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.subject).execute(&w.pool).await.unwrap();
-    let c = erase_principal_rows(&w.pool, w.subject, PrincipalId(w.key), "test").await.unwrap();
-    assert_eq!(c.agent_runs_removed, 1, "the bound run goes with its subject");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.subject)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let c = erase_principal_rows(&w.pool, w.subject, PrincipalId(w.key), "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        c.agent_runs_removed, 1,
+        "the bound run goes with its subject"
+    );
     assert!(c.egress_rows_removed >= 2);
-    assert_eq!(count(&w, &format!("SELECT count(*) FROM agent_run WHERE id = '{run_id}'")).await, 0);
-    assert_eq!(count(&w, &format!("SELECT count(*) FROM agent_run WHERE id = '{plain}'")).await, 1, "the key user's own run stays");
+    assert_eq!(
+        count(
+            &w,
+            &format!("SELECT count(*) FROM agent_run WHERE id = '{run_id}'")
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &w,
+            &format!("SELECT count(*) FROM agent_run WHERE id = '{plain}'")
+        )
+        .await,
+        1,
+        "the key user's own run stays"
+    );
     let scrubbed = task::get_task(&w.pool, call.id).await.unwrap().unwrap();
     assert_eq!(scrubbed.description, "[erased]");
-    assert_ne!(scrubbed.status, task::TaskStatus::Running, "the call's task was cancelled");
-    let again = erase_principal_rows(&w.pool, w.subject, PrincipalId(w.key), "test").await.unwrap();
-    assert_eq!((again.agent_runs_removed, again.egress_rows_removed), (0, 0), "a second erase is a no-op");
+    assert_ne!(
+        scrubbed.status,
+        task::TaskStatus::Running,
+        "the call's task was cancelled"
+    );
+    let again = erase_principal_rows(&w.pool, w.subject, PrincipalId(w.key), "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.agent_runs_removed, again.egress_rows_removed),
+        (0, 0),
+        "a second erase is a no-op"
+    );
 }
