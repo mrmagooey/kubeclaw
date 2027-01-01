@@ -1036,6 +1036,7 @@ mod workspace_failed_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -1112,6 +1113,7 @@ mod tool_job_failed_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 

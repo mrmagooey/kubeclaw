@@ -185,6 +185,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             shm_mib: None,
             exec: None,
             volumes: vec![],
+            network: None,
         },
     )
     .await

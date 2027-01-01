@@ -128,6 +128,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         };
         VisibleTool {
             name: name.to_string(),
@@ -157,5 +158,13 @@ mod tests {
         ]})));
         let got = eligibility(&jobs, &visible, names.iter().copied());
         assert_eq!(got, vec![true, false, false, false, false, true], "ImageMismatch is a barrier; the rest are unchanged");
+        // a tool that declares network: profile with no binding is refused at admission (Missing): a barrier, even opted in
+        let mut declared = registry_tool("declared", true);
+        if let ToolSource::Registry(row) = &mut declared.source {
+            row.network = Some(kubeclaw_store::registry::ToolNetwork::Profile);
+        }
+        let visible = vec![registry_tool("par", true), declared];
+        let got = eligibility(&jobs, &visible, ["par", "declared"].iter().copied());
+        assert_eq!(got, vec![true, false], "Missing is a barrier");
     }
 }

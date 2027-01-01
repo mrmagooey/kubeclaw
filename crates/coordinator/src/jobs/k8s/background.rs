@@ -288,6 +288,7 @@ pub(super) mod background_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -1939,7 +1940,7 @@ pub(super) mod background_tests {
                 Some(p) => egress_runner(client, p),
                 None => runner(client),
             };
-            assert_eq!(JobRunner::egress_gate(&r, &t), crate::egress::EgressGate::Unbound);
+            assert_eq!(JobRunner::egress_gate(&r, &t), crate::egress::EgressGate::Missing);
             let res = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
             match res {
                 JobResult::Error { stderr_tail, .. } => {
@@ -1952,6 +1953,62 @@ pub(super) mod background_tests {
             let e = r.egress_for_scope(&r.egress_snapshot(), &t, &kubeclaw_broker::ScopeClaim::Unscoped, None).await.unwrap_err().to_string();
             assert!(e.contains("sandbox 'box' has network: profile but no egress profile binds 'sandbox:box'"), "{e}");
         }
+    }
+
+    /// A registry tool that declares `network: "profile"` is refused by the runner itself when no binding names it (the turn layer
+    /// refuses first): the model sees the clear reason, nothing reaches the apiserver. Bound, it runs under the profile; undeclared and
+    /// unbound, it runs exactly as before (no profile label).
+    #[tokio::test]
+    async fn a_tool_declaring_network_profile_with_no_binding_is_refused_before_anything_is_created() {
+        let mut t = tool();
+        t.network = Some(kubeclaw_store::registry::ToolNetwork::Profile);
+        // No profiles at all, and a profile that binds another tool only.
+        for profiles in [None, Some(profiles_for("other_tool", &t.image))] {
+            let (client, seen) = created_api();
+            let r = match &profiles {
+                Some(p) => egress_runner(client, p),
+                None => runner(client),
+            };
+            assert_eq!(JobRunner::egress_gate(&r, &t), crate::egress::EgressGate::Missing);
+            let res = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+            assert_eq!(
+                res,
+                JobResult::Error { exit_code: 1, stderr_tail: crate::egress::unbound_message(&t.name) },
+                "the model sees why"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "nothing was sent to the apiserver");
+        }
+        // Control: bound, the Job carries the profile label.
+        let (client, seen) = created_api();
+        let r = egress_runner(client, &profiles_for(&t.name, &t.image));
+        let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        let job = posted_job(&seen).expect("a bound declaring tool creates its Job");
+        assert!(job["spec"]["template"]["metadata"]["labels"].get("kubeclaw.io/egress-profile").is_some(), "{job}");
+        // Control: the same tool undeclared and unbound runs as before, with no profile label.
+        let (client, seen) = created_api();
+        let r = runner(client);
+        let mut plain = t.clone();
+        plain.network = None;
+        assert_eq!(JobRunner::egress_gate(&r, &plain), crate::egress::EgressGate::Unbound);
+        let _ = r.attempt(&plain, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        let job = posted_job(&seen).expect("an undeclared tool creates its Job");
+        assert!(job["spec"]["template"]["metadata"]["labels"].get("kubeclaw.io/egress-profile").is_none(), "{job}");
+    }
+
+    /// A scoped call of a declaring tool with no binding is refused for the missing binding, not as a profile pod: there is no pod.
+    #[tokio::test]
+    async fn a_scoped_declaring_tool_without_a_binding_is_refused_as_missing_not_as_a_profile_pod() {
+        let scoped = kubeclaw_broker::ScopeClaim::Scoped {
+            root: uuid::Uuid::new_v4(),
+            scope: std::sync::Arc::new(kubeclaw_broker::TargetScope::parse(&json!({"targets": [{"host": "a.example.test"}]})).unwrap()),
+        };
+        let mut t = tool();
+        t.network = Some(kubeclaw_store::registry::ToolNetwork::Profile);
+        let (client, _seen) = created_api();
+        let r = runner(client);
+        let e = r.egress_for_scope(&r.egress_snapshot(), &t, &scoped, None).await.unwrap_err();
+        assert!(matches!(e, super::super::egress::EgressRefusal::Missing(_)), "{e}");
+        assert_eq!(e.to_string(), crate::egress::unbound_message(&t.name));
     }
 
     #[tokio::test]

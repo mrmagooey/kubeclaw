@@ -3526,6 +3526,7 @@ mod tests {
             shm_mib: None,
             exec: None,
             volumes: vec![],
+            network: None,
         }
     }
 

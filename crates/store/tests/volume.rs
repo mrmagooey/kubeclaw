@@ -404,6 +404,7 @@ fn tool(name: &str, volumes: Vec<VolumeDecl>) -> kubeclaw_store::registry::ToolM
         shm_mib: None,
         exec: None,
         volumes,
+        network: None,
     }
 }
 

@@ -143,7 +143,10 @@ pub enum Resolution<'a> {
     ImageMismatch(&'a Profile),
 }
 
-/// The owned form of a resolution, for the `JobRunner` trait and the tool-call path (no lifetime into the runner).
+/// The owned form of a resolution, for the `JobRunner` trait and the tool-call path (no lifetime into the runner). `Unbound` is a row
+/// that no binding names and that does not need one; `Missing` is a row that needs one (a tool declaring `network: "profile"`, a
+/// `network: profile` sandbox) and has none, which is refused everywhere. `EgressProfiles::gate` alone never yields `Missing`: the
+/// row's requirement is added by `jobs::k8s::egress_gate_of`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum EgressGate {
     #[default]
@@ -151,6 +154,8 @@ pub enum EgressGate {
     /// `posture` is `Profile::posture` of the profile: it changes whenever the pod a call would get changes.
     Bound { profile: String, requires_approval: bool, posture: String },
     ImageMismatch { profile: String },
+    /// The row requires a binding under its key and no binding names it: every call is refused.
+    Missing,
 }
 
 impl EgressGate {
@@ -166,6 +171,22 @@ impl EgressGate {
 /// The model-visible refusal of a call whose profile changed (a reload) between its admission and its spawn. No image in the text.
 pub fn changed_message(key: &str) -> String {
     format!("the operator's egress profile for '{key}' changed while this call was being started; call the tool again")
+}
+
+const UNBOUND_SUFFIX: &str =
+    "' has network: profile but no egress profile binds it; the operator must bind it before the tool can run";
+
+/// The model-visible refusal of a call to a tool that declares `network: "profile"` while no egress profile binds it. The name is the
+/// tool's own; no image in the text.
+pub fn unbound_message(tool: &str) -> String {
+    format!("tool '{tool}{UNBOUND_SUFFIX}")
+}
+
+/// Whether `tail` is exactly an `unbound_message` (so the failure is the platform's, `tool_unavailable`, not the tool's own error).
+pub fn is_unbound_message(tail: &str) -> bool {
+    tail.strip_prefix("tool '")
+        .and_then(|rest| rest.strip_suffix(UNBOUND_SUFFIX))
+        .is_some_and(|name| !name.is_empty() && !name.contains('\''))
 }
 
 /// The model-visible refusal for a bound name whose registered image differs from the operator's binding.

@@ -914,6 +914,7 @@ async fn an_image_mismatch_fails_before_any_prompt_and_runs_nothing() {
         {"name": "scan2", "tools": [{"name": "plain", "image": "registry.example/plain-v2@sha256:22"}]}
     ]})));
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let turn = format!("turn_id={} ", r.turn_id);
     finish(&w, r).await;
     assert_eq!(
         text_of(&w, 1, "c1"),
@@ -929,11 +930,12 @@ async fn an_image_mismatch_fails_before_any_prompt_and_runs_nothing() {
     assert!(w.jobs.received().is_empty(), "no Job ran");
     assert!(approval_audit(&w.pool).await.is_empty(), "a mismatch is not an approval decision");
     let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
-    // The log buffer is process-global, so count per tool: exactly one WARN for each refused call.
+    // The log buffer is process-global (another test refuses `plain` for a mismatch too), so count per turn and tool: exactly one
+    // WARN for each refused call.
     for tool in ["reg_gated", "plain"] {
         let msg = "egress profile image mismatch: tool call refused";
         let needle = format!("tool={tool} ");
-        let n = logs.lines().filter(|l| l.contains(msg) && l.contains(&needle)).count();
+        let n = logs.lines().filter(|l| l.contains(msg) && l.contains(&needle) && l.contains(&turn)).count();
         assert_eq!(n, 1, "WARN lines for {tool}");
     }
     // Positive control: the same world with the matching image runs `plain` (ungated); `reg_gated` is tested below.
@@ -1014,6 +1016,79 @@ async fn a_reloaded_profile_applies_to_the_next_call() {
         "tool 'plain' is bound to egress profile 'scan' but its registered image differs from the operator's binding"
     );
     assert_eq!(w.sink.prompts().len(), 1);
+}
+
+const UNBOUND_PLAIN: &str =
+    "tool 'plain' has network: profile but no egress profile binds it; the operator must bind it before the tool can run";
+
+async fn declare_network(w: &W, tool: &str, requires_approval: bool) {
+    sqlx::query("UPDATE tool_manifest SET network = 'profile', requires_approval = $2 WHERE name = $1")
+        .bind(tool)
+        .bind(requires_approval)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+/// A tool that declares `network: "profile"` with no binding is refused at admission with the model-visible reason: no prompt (even
+/// for a flagged tool), no Job, no audit row, one WARN. Once a binding names it, the next call prompts (the manifest flag) and runs.
+#[tokio::test]
+async fn a_tool_that_declares_network_profile_is_refused_before_any_prompt_until_it_is_bound() {
+    let log = shared_log_buf();
+    let w = world(vec![
+        batch(vec![call("c1", "plain", json!({}))]),
+        done(),
+        batch(vec![call("c2", "plain", json!({}))]),
+        done(),
+    ])
+    .await;
+    declare_network(&w, "plain", true).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let turn = format!("turn_id={}", r.turn_id);
+    finish(&w, r).await;
+    assert_eq!(text_of(&w, 1, "c1"), UNBOUND_PLAIN);
+    assert!(is_error_of(&w, 1, "c1"));
+    assert_eq!(w.sink.last_failure_codes(), ["tool_unavailable"]);
+    assert!(w.sink.prompts().is_empty(), "no approval prompt for a call that cannot run");
+    assert!(w.jobs.received().is_empty(), "no Job ran");
+    assert!(approval_audit(&w.pool).await.is_empty(), "a missing binding is not an approval decision");
+    let logs = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    let msg = "a tool that declares network: profile has no egress profile binding: tool call refused";
+    // The log buffer is process-global: count this turn's lines only.
+    let n = logs
+        .lines()
+        .filter(|l| l.contains(msg) && l.contains("WARN"))
+        .filter(|l| l.split_whitespace().any(|f| f == turn) && l.split_whitespace().any(|f| f == "tool=plain"))
+        .count();
+    assert_eq!(n, 1, "one WARN for the refused call");
+    // The operator binds it: the next call is gated by the manifest flag only, and runs after approval.
+    bind_one(&w, "plain", &tool_image("plain"), Some(false));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let (code, _) = prompt(&w, 1).await;
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
+    finish(&w, r).await;
+    assert_eq!(w.sink.prompts().len(), 1, "exactly one prompt");
+    assert_eq!(w.jobs.received().len(), 1, "the bound call runs");
+}
+
+/// A declaring BACKGROUND tool with no binding creates no task row, no start and no prompt.
+#[tokio::test]
+async fn a_declaring_background_tool_without_a_binding_creates_no_task() {
+    let w = world(vec![batch(vec![call("c1", "bg_gated", json!({"x": 1}))]), done()]).await;
+    declare_network(&w, "bg_gated", true).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    finish(&w, r).await;
+    assert_eq!(
+        text_of(&w, 1, "c1"),
+        "tool 'bg_gated' has network: profile but no egress profile binds it; the operator must bind it before the tool can run"
+    );
+    assert!(w.sink.prompts().is_empty());
+    assert!(w.jobs.started().is_empty(), "no background Job was started");
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'job'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0, "no task row was queued");
 }
 
 const CHANGED_PLAIN: &str =

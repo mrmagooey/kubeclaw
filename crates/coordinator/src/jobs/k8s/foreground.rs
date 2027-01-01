@@ -774,6 +774,7 @@ mod mock_apiserver_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -1765,6 +1766,7 @@ mod exec_tests {
             run_as: None,
             shm_mib: None,
             exec,
+            network: None,
         }
     }
 
@@ -2592,6 +2594,7 @@ mod foreground_cap_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 

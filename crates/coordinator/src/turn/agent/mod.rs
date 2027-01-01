@@ -325,7 +325,8 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
             let egress_ok = match super::schedule::egress_gate_of(jobs, t) {
                 EgressGate::Unbound => true,
                 EgressGate::Bound { requires_approval, .. } => approval_reachable || !requires_approval,
-                EgressGate::ImageMismatch { .. } => false,
+                // Both are operator faults that refuse every call: a run never spends an iteration on one.
+                EgressGate::ImageMismatch { .. } | EgressGate::Missing => false,
             };
             if !egress_ok {
                 return false;

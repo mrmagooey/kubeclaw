@@ -636,6 +636,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 shm_mib,
                 exec_text,
                 volumes_text,
+                network,
             }| {
                 // A value that is not JSON reads as Null, which `tool_gates_from_db` turns into (gated, serial) with a WARN.
                 let (requires_approval, parallel_safe) = kubeclaw_store::registry::tool_gates_from_db(
@@ -680,6 +681,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     &name,
                     volumes_text.and_then(|t| serde_json::from_str(&t).ok()),
                 );
+                let network = kubeclaw_store::registry::tool_network_from_db(&name, network.as_deref());
                 Ok(ToolManifestRow {
                     exec,
                     sandbox: None,
@@ -702,6 +704,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     identity_claims,
                     background_deadline_seconds,
                     background_reporting,
+                    network,
                 })
             },
         )
@@ -1316,6 +1319,7 @@ mod description_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -1567,6 +1571,7 @@ mod loader_tests {
             shm_mib: None,
             exec: None,
             volumes: vec![],
+            network: None,
         }
     }
 
@@ -2015,6 +2020,7 @@ mod parallel_eligible_tests {
                 run_as: None,
                 shm_mib: None,
                 exec: None,
+                network: None,
             }),
             args_check: ToolArgsCheck::default(),
             output_check: ToolArgsCheck::default(),

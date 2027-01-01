@@ -42,6 +42,26 @@ fn rejects_a_tool_manifest_carrying_egress_hosts() {
     assert!(validate(SchemaKind::ManifestTool, &v).is_err());
 }
 
+/// A tool may declare that it needs an operator egress profile (`network: "profile"`, as a sandbox does). The member only
+/// declares the requirement: it cannot say what the pod may reach, so `"profile"` is its only value.
+#[test]
+fn accepts_a_tool_manifest_declaring_network_profile() {
+    let v = json!({"name":"http_get","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                   "description":"d","args_json_schema":{},"credentials":[],
+                   "timeout_seconds":30,"needs_workspace":false,"network":"profile"});
+    assert!(validate(SchemaKind::ManifestTool, &v).is_ok());
+}
+
+#[test]
+fn rejects_a_tool_network_other_than_profile() {
+    for bad in [json!("broker"), json!("none"), json!(true), json!("")] {
+        let v = json!({"name":"http_get","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                       "description":"d","args_json_schema":{},"credentials":[],
+                       "timeout_seconds":30,"needs_workspace":false,"network":bad});
+        assert!(validate(SchemaKind::ManifestTool, &v).is_err(), "network {bad} must be refused");
+    }
+}
+
 #[test]
 fn rejects_an_unpinned_image() {
     let v = json!({"name":"http_get","image":"ghcr.io/x:latest",

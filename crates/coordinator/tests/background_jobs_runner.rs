@@ -151,6 +151,7 @@ fn tool_row() -> ToolManifestRow {
         run_as: None,
         shm_mib: None,
         exec: None,
+        network: None,
     }
 }
 

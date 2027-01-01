@@ -104,6 +104,10 @@ pub struct ToolManifestRow {
     /// layer (`turn::volume`), which resolves them to `ToolInvocation::mounts`; the runner itself never looks at it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<kubeclaw_store::volume::VolumeDecl>,
+    /// `tool_manifest.network` (docs/specs/2026-10-26-v2-egress-profiles.md, amendment 2027-01-01): `Some(Profile)` = the tool needs an
+    /// operator egress profile binding and is refused without one. Read only through `k8s::egress::requires_profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<kubeclaw_store::registry::ToolNetwork>,
 }
 
 /// The network mode of a sandbox Job.
@@ -775,10 +779,11 @@ pub trait JobRunner: Send + Sync {
 
     /// How the operator's egress profiles treat this registry tool, asked BEFORE the approval check and before a
     /// background task is queued. It is a trait method, not a `TurnDeps` field, because the runner already owns the
-    /// loaded profiles and re-resolves them at spawn: one source of truth. Defaulted to `Unbound` (no profiles), so a
-    /// runner that holds profiles, as `K8sJobRunner` does, MUST override it or its profiles are silently ignored here.
-    fn egress_gate(&self, _tool: &ToolManifestRow) -> crate::egress::EgressGate {
-        crate::egress::EgressGate::Unbound
+    /// loaded profiles and re-resolves them at spawn: one source of truth. Defaulted to the gate under no profiles (`Unbound`, or
+    /// `Missing` for a row that requires a binding), so a runner that holds profiles, as `K8sJobRunner` does, MUST override it or its
+    /// profiles are silently ignored here.
+    fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        k8s::egress_gate_of(&crate::egress::EgressProfiles::default(), tool)
     }
 
     /// `run` for a tool whose dispatch resolved services (spec 5.1). The default delegates an EMPTY grant to `run` and refuses a
@@ -973,6 +978,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 

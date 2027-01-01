@@ -51,10 +51,23 @@ pub(super) fn egress_key(tool: &ToolManifestRow) -> Option<&str> {
     }
 }
 
-/// The egress gate of a row, shared by the real and the fake runner.
+/// Whether the row needs an operator binding under its `egress_key` and must be refused without one: a `network: profile` sandbox, or
+/// a registry tool that declares `network: "profile"`. The one reader of `ToolManifestRow::network`.
+pub(crate) fn requires_profile(tool: &ToolManifestRow) -> bool {
+    match &tool.sandbox {
+        Some(s) => s.network == crate::jobs::SandboxNetwork::Profile,
+        None => tool.network == Some(kubeclaw_store::registry::ToolNetwork::Profile),
+    }
+}
+
+/// The egress gate of a row, shared by the real and the fake runner (and the trait default): `Missing` when the row requires a
+/// binding and none names its key.
 pub(crate) fn egress_gate_of(profiles: &crate::egress::EgressProfiles, tool: &ToolManifestRow) -> crate::egress::EgressGate {
     match egress_key(tool) {
-        Some(k) => profiles.gate(k, &tool.image),
+        Some(k) => match profiles.gate(k, &tool.image) {
+            crate::egress::EgressGate::Unbound if requires_profile(tool) => crate::egress::EgressGate::Missing,
+            gate => gate,
+        },
         None => crate::egress::EgressGate::Unbound,
     }
 }
@@ -129,6 +142,8 @@ pub(crate) enum EgressRefusal {
     PolicyFailed,
     /// The profile gate differs from the one the call was admitted under (a reload in between); carries `egress::changed_message`.
     Changed(String),
+    /// A registry tool that declares `network: "profile"` has no binding; carries `egress::unbound_message`.
+    Missing(String),
     /// An image mismatch, a missing binding or any other configuration error.
     Other(anyhow::Error),
 }
@@ -139,7 +154,7 @@ impl std::fmt::Display for EgressRefusal {
             Self::GateOff(e) => e.fmt(f),
             Self::TargetDenied => f.write_str("a target of the task's scope is inside the operator's deny ranges or outside its allow-list"),
             Self::PolicyFailed => f.write_str("the task's network policies could not be applied"),
-            Self::Changed(text) => f.write_str(text),
+            Self::Changed(text) | Self::Missing(text) => f.write_str(text),
             Self::Other(e) => e.fmt(f),
         }
     }
@@ -163,7 +178,7 @@ pub(super) fn egress_refusal_result(
             return sandbox_refused(job_name, tool, inv, refusal.into_error(), crate::jobs::SANDBOX_REFUSED)
         }
         // The key is the tool's own name, so the text is safe to show; nothing was created and a new call resolves afresh.
-        EgressRefusal::Changed(text) => return crate::jobs::JobResult::Error { exit_code: 1, stderr_tail: text.clone() },
+        EgressRefusal::Changed(text) | EgressRefusal::Missing(text) => return crate::jobs::JobResult::Error { exit_code: 1, stderr_tail: text.clone() },
         _ => return tool_job_failed(job_name, tool, inv, refusal.into_error()),
     };
     record_scoped_refusal(reason);
@@ -192,7 +207,7 @@ impl EgressRefusal {
     pub(crate) fn into_error(self) -> anyhow::Error {
         match self {
             Self::Other(e) => e,
-            Self::Changed(text) => anyhow::anyhow!(text),
+            Self::Changed(text) | Self::Missing(text) => anyhow::anyhow!(text),
             other => anyhow::Error::new(other),
         }
     }
@@ -214,7 +229,7 @@ impl K8sJobRunner {
         admitted: Option<&crate::egress::EgressGate>,
     ) -> Result<EgressChoice<'p>, EgressRefusal> {
         check_admitted(profiles, tool, admitted)?;
-        let Some(profile) = egress_for_unscoped(profiles, tool).map_err(EgressRefusal::Other)? else {
+        let Some(profile) = egress_for_unscoped(profiles, tool)? else {
             return Ok(EgressChoice::None);
         };
         let kubeclaw_broker::ScopeClaim::Scoped { root, scope } = scope else {
@@ -276,20 +291,24 @@ pub(crate) fn admitted_refusal(
 fn egress_for_unscoped<'p>(
     profiles: &'p crate::egress::EgressProfiles,
     tool: &ToolManifestRow,
-) -> anyhow::Result<Option<&'p crate::egress::Profile>> {
+) -> Result<Option<&'p crate::egress::Profile>, EgressRefusal> {
     // A sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
-    // `sandbox:<name>`.
+    // `sandbox:<name>`; a registry tool requires one when it declares `network: "profile"`.
     let Some(key) = egress_key(tool) else { return Ok(None) };
     match profiles.resolve(key, &tool.image) {
-        crate::egress::Resolution::None if tool.sandbox.is_some() => anyhow::bail!(
+        crate::egress::Resolution::None if tool.sandbox.is_some() => Err(EgressRefusal::Other(anyhow::anyhow!(
             "sandbox '{}' has network: profile but no egress profile binds '{key}'",
             tool.sandbox.as_ref().map_or("", |s| s.name.as_str())
-        ),
+        ))),
+        crate::egress::Resolution::None if requires_profile(tool) => {
+            tracing::warn!(tool = %key, "a tool that declares network: profile has no egress profile binding at spawn: tool call refused");
+            Err(EgressRefusal::Missing(crate::egress::unbound_message(key)))
+        }
         crate::egress::Resolution::None => Ok(None),
         crate::egress::Resolution::Bound(p) => Ok(Some(p)),
         crate::egress::Resolution::ImageMismatch(p) => {
             tracing::warn!(tool = %key, profile = %p.name, "egress profile image mismatch at spawn");
-            anyhow::bail!(crate::egress::mismatch_message(key, &p.name))
+            Err(EgressRefusal::Other(anyhow::anyhow!(crate::egress::mismatch_message(key, &p.name))))
         }
     }
 }

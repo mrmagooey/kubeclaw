@@ -388,6 +388,7 @@ impl SandboxEntry {
                 work_mib: self.limits.work_mib,
             }),
             volumes: self.volumes.clone(),
+            network: None,
         }
     }
 }

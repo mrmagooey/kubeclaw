@@ -2079,9 +2079,11 @@ fn scoped_profile_refusal(ctx: &TurnContext, name: &str, text: &str, reason: cra
     AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None))
 }
 
-/// P9 for a registry tool: the gate its call is admitted under (a bound profile may require approval). A scoped call to a tool that has a profile (bound, or bound to
-/// another image) is refused `profile_pod` first while the task network policies are off (TS28: the pod's egress is the operator's, not
-/// the task's; with them on the runner confines the pod); an image mismatch fails closed.
+/// P9 for a registry tool: the gate its call is admitted under (a bound profile may require approval). A tool that declares
+/// `network: "profile"` with no binding is refused first (there is no profile pod to confine; the missing binding is the reason). A
+/// scoped call to a tool that has a profile (bound, or bound to another image) is refused `profile_pod` next while the task network
+/// policies are off (TS28: the pod's egress is the operator's, not the task's; with them on the runner confines the pod); an image
+/// mismatch fails closed.
 fn registry_egress_gate(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -2090,13 +2092,18 @@ fn registry_egress_gate(
     scope: &kubeclaw_broker::ScopeClaim,
 ) -> Result<crate::egress::EgressGate, AdmitStop> {
     let gate = deps.jobs.egress_gate(manifest);
+    if gate == crate::egress::EgressGate::Missing {
+        tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, "a tool that declares network: profile has no egress profile binding: tool call refused");
+        let text = crate::egress::unbound_message(name);
+        return Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), failure::FailureCode::ToolUnavailable, None)));
+    }
     if scope::is_scoped(scope) && !matches!(gate, crate::egress::EgressGate::Unbound) {
         if let Some((text, reason)) = scope::profile_pod_refusal(deps, false) {
             return Err(scoped_profile_refusal(ctx, name, text, reason));
         }
     }
     match gate {
-        crate::egress::EgressGate::Unbound | crate::egress::EgressGate::Bound { .. } => Ok(gate),
+        crate::egress::EgressGate::Unbound | crate::egress::EgressGate::Bound { .. } | crate::egress::EgressGate::Missing => Ok(gate),
         crate::egress::EgressGate::ImageMismatch { profile } => {
             tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, profile = %profile, "egress profile image mismatch: tool call refused");
             Err(AdmitStop::Refused((
@@ -2462,7 +2469,8 @@ async fn admit_sandbox(
                 profile_requires |= matches!(gate, crate::egress::EgressGate::Bound { requires_approval: true, .. });
                 egress = Some(gate);
             }
-            crate::egress::EgressGate::Unbound => {
+            // `Missing` is what an unbound profile sandbox reads; `Unbound` cannot occur for one but stays refused.
+            crate::egress::EgressGate::Missing | crate::egress::EgressGate::Unbound => {
                 let text = format!("sandbox {} has network: profile but no egress profile binds {key}", entry.name);
                 return Err(refused(metrics::RefusalKind::Platform, &text, failure::FailureCode::ToolUnavailable));
             }
@@ -7076,6 +7084,7 @@ pub(crate) mod claims_site_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         })
     }
 
@@ -7639,6 +7648,7 @@ pub(crate) mod claims_site_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 

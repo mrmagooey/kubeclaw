@@ -768,6 +768,7 @@ mod spec_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -3258,6 +3259,7 @@ pub(super) mod sandbox_tests {
                 work_mib: 128,
             }),
             volumes: Vec::new(),
+            network: None,
         }
     }
 
