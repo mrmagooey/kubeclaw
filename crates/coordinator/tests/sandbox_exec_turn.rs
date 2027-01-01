@@ -22,7 +22,7 @@ use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::turn::agent::SYSTEM_PREFIX;
 use kubeclaw_coordinator::turn::approval::Decision;
 use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
-use kubeclaw_coordinator::turn::sandbox::{exec_total, SANDBOX_EXEC_TOOL};
+use kubeclaw_coordinator::turn::sandbox::{exec_total, SANDBOX_EXEC_TOOL, SANDBOX_NONE_AVAILABLE, SANDBOX_NO_USER, SANDBOX_SWITCHED_OFF};
 use kubeclaw_coordinator::turn::{OutboundRich, TurnKind};
 use kubeclaw_coordinator::{run_turn, FakeCapability, OutboundSink, RouteOutcome, TurnDeps};
 use kubeclaw_store::agent_profile::{self, AgentMode, AgentProfile};
@@ -364,6 +364,30 @@ async fn not_offered_when_the_switch_is_off() {
     let w = world(vec![done()], vec![sb("sw_a", "always", any())], Opts { disabled: true, ..Default::default() }).await;
     run(&w).await;
     assert!(offered(&w, 0).is_none());
+}
+
+/// A call to the sandbox tool on a turn that was not offered it is answered with why, never `unknown tool`, and never names a sandbox.
+#[tokio::test]
+async fn a_call_to_the_sandbox_tool_when_it_was_not_offered_says_why() {
+    let not_offered = |reason: &str| (format!("{SANDBOX_EXEC_TOOL} is not offered on this turn: {reason}"), true);
+    let script = || vec![batch(vec![call("c1", args("sw_a", json!(["/bin/true"])))]), done()];
+
+    let w = world(script(), vec![sb("sw_a", "always", any())], Opts { disabled: true, ..Default::default() }).await;
+    run(&w).await;
+    assert_eq!(seen(&w, "c1"), not_offered(SANDBOX_SWITCHED_OFF));
+    assert!(w.jobs.received().is_empty());
+
+    let w = world(script(), vec![sb("sw_a", "always", any())], Opts::default()).await;
+    run_kind(&w, TurnKind::Scheduled, "s1").await;
+    assert_eq!(seen(&w, "c1"), not_offered(SANDBOX_NO_USER));
+    assert!(w.jobs.received().is_empty());
+
+    let w = world(script(), vec![sb("sw_a", "always", any()).ungranted()], Opts::default()).await;
+    run(&w).await;
+    let (text, is_error) = seen(&w, "c1");
+    assert_eq!((text.clone(), is_error), not_offered(SANDBOX_NONE_AVAILABLE));
+    assert!(!text.contains("sw_a") && !text.contains("sandbox:"), "{text}");
+    assert!(w.jobs.received().is_empty());
 }
 
 #[tokio::test]

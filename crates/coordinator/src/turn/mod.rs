@@ -2100,6 +2100,55 @@ fn registry_egress_gate(
     }
 }
 
+/// The refusal of a call whose name is not in the turn's visible list. A real `kubeclaw/` built-in the turn did not offer says why
+/// (`<tool> is not offered on this turn: <reason>`), from the deployment switch and the turn's kind only (no policy call, no store
+/// read, never a sandbox, profile or grant name); any other name stays `unknown tool <name>`. Same kind and failure code either way.
+fn not_offered_refusal(deps: &TurnDeps, ctx: &TurnContext, name: &str) -> PreDispatchRefusal {
+    let in_run = ctx.agent_run().is_some();
+    let reason = if name == sandbox::SANDBOX_EXEC_TOOL {
+        Some(if !deps.turn_control.sandbox_exec() {
+            sandbox::SANDBOX_SWITCHED_OFF
+        } else if !in_run && !agent::user_present(ctx) {
+            sandbox::SANDBOX_NO_USER
+        } else if in_run {
+            sandbox::SANDBOX_NOT_IN_RUN
+        } else {
+            sandbox::SANDBOX_NONE_AVAILABLE
+        })
+    } else if name == agent::RUN_AGENT_TOOL || name == agent::START_AGENT_TOOL {
+        Some(if in_run && name == agent::START_AGENT_TOOL {
+            tools::AGENT_NO_BACKGROUND_IN_RUN
+        } else if in_run && !matches!(ctx.kind, TurnKind::AgentRun { nest: true, .. }) {
+            tools::AGENT_NO_NESTING
+        } else {
+            tools::AGENT_NONE_AVAILABLE
+        })
+    } else {
+        deps.builtins.iter().find(|b| b.name() == name).map(|b| {
+            if !b.offered_in(ctx) {
+                tools::BUILTIN_NOT_IN_KIND
+            } else if in_run {
+                tools::BUILTIN_NOT_IN_RUNS
+            } else {
+                tools::BUILTIN_NOT_PERMITTED
+            }
+        })
+    };
+    let text = match reason {
+        Some(reason) => {
+            tracing::debug!(tool = name, reason, "a built-in the model named was not offered");
+            format!("{name} is not offered on this turn: {reason}")
+        }
+        None => format!("unknown tool {name}"),
+    };
+    (
+        metrics::RefusalKind::Platform,
+        serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true}),
+        failure::FailureCode::InvalidCall,
+        None,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn admit_tool_call_steps<'a>(
     deps: &TurnDeps,
@@ -2132,17 +2181,8 @@ async fn admit_tool_call_steps<'a>(
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
-        // Reachable only if the model hallucinates a name it was never
-        // shown -- step 6 never put it in `visible` in the first place.
-        return Ok(Err(AdmitStop::Refused((
-            metrics::RefusalKind::Platform,
-            serde_json::json!({
-                "content": [{"type": "text", "text": format!("unknown tool {name}")}],
-                "isError": true,
-            }),
-            failure::FailureCode::InvalidCall,
-            None,
-        ))));
+        // Reachable only if the model names a tool it was never shown: step 6 never put it in `visible` in the first place.
+        return Ok(Err(AdmitStop::Refused(not_offered_refusal(deps, ctx, name))));
     };
 
     // Step 9: re-authorize. Grants can change mid-conversation; step 6

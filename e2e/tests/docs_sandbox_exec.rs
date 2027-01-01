@@ -62,6 +62,7 @@ fn install_admin_api_and_changelog_mention_the_feature() {
         &[
             "| `KUBECLAW_SANDBOX_EXEC` |",
             "### Operating sandboxes (migration 0082)",
+            "**Which turns are offered it.**",
             "Migration `0082`",
             "`kubeclaw-sandbox-deny`",
             "`get` on `networkpolicies` with `resourceNames: [kubeclaw-sandbox-deny]`",

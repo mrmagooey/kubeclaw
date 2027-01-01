@@ -327,9 +327,13 @@ async fn the_tools_are_authorized_like_every_builtin_including_the_unverified_ce
         "positive control: on the verified channel the grant works"
     );
     let refused = run("chan-u", conv_u).await;
-    assert!(
-        refused.contains("unknown tool"),
-        "the unverified ceiling hides the tool: {refused}"
+    assert_eq!(
+        refused,
+        format!(
+            "kubeclaw/list_tasks is not offered on this turn: {}",
+            kubeclaw_coordinator::turn::tools::BUILTIN_NOT_PERMITTED
+        ),
+        "the unverified ceiling hides the tool, and the reason names no grant"
     );
 }
 
@@ -476,7 +480,10 @@ async fn both_task_tools_are_gated_by_user_and_channel_grants_and_the_unverified
     )
     .await
     .unwrap();
-    assert!(result_text(&llm.requests()[1], "g1").contains("unknown tool"));
+    assert!(result_text(&llm.requests()[1], "g1").contains(&format!(
+        "{CANCEL_TASK_TOOL} is not offered on this turn: {}",
+        kubeclaw_coordinator::turn::tools::BUILTIN_NOT_PERMITTED
+    )));
     assert_eq!(
         task::get_task(&t.pool, running.id)
             .await
