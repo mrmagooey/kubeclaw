@@ -1,0 +1,89 @@
+# Builds the three core images (kubeclaw-broker, kubeclaw-coordinator, kubeclaw-operator) from the `broker`, `coordinator` and
+# `operator` targets of e2e/images.Dockerfile, the same targets scripts/release.sh builds, and smoke-checks them as release.sh does.
+#
+# Pull requests build and check only. A push to main also publishes <prefix>/kubeclaw-<name>:main and :sha-<12 hex>. A tag vX.Y.Z
+# publishes :X.Y.Z (the tag the chart uses by default, its appVersion): the tag must match charts/kubeclaw/Chart.yaml appVersion, and
+# a version tag that already exists in the registry (scripts/release.sh --publish pushed it) is left as it is, never overwritten.
+# <prefix> is ghcr.io/<repository owner>, the chart's image.registry for the upstream repository; publishing uses the workflow's own
+# GITHUB_TOKEN (packages: write on this one job). linux/amd64 only, like scripts/release.sh.
+#
+# The cargo build runs inside the musl builder stage with at most 4 compiler jobs (CARGO_BUILD_JOBS): one job per CPU ran out of
+# memory on a 20-CPU, 16 GB host, and 4 jobs peaked at about 7 GB there. Every step passes the same build argument, so the
+# three targets share one builder stage; its BuildKit layers are kept in the GitHub Actions cache (scope core-images),
+# so a commit that changes no source reuses them. Any source change rebuilds the workspace: the Dockerfile's cargo cache mounts do
+# not survive between runs. The steps that are not an action are scripts/ci-images.sh (self-test scripts/tests/ci_images_test.sh).
+#
+# This workflow has not yet run on a hosted runner: how long a cold build takes there is not known (the timeout is a guess).
+name: images
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  core-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build broker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: e2e/images.Dockerfile
+          build-args: CARGO_BUILD_JOBS=4
+          target: broker
+          tags: kubeclaw-broker:ci
+          load: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=core-images
+          cache-to: type=gha,scope=core-images,mode=max
+      - name: Build coordinator
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: e2e/images.Dockerfile
+          build-args: CARGO_BUILD_JOBS=4
+          target: coordinator
+          tags: kubeclaw-coordinator:ci
+          load: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=core-images
+      - name: Build operator
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: e2e/images.Dockerfile
+          build-args: CARGO_BUILD_JOBS=4
+          target: operator
+          tags: kubeclaw-operator:ci
+          load: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=core-images
+      - name: Smoke check
+        run: scripts/ci-images.sh smoke ci
+      - name: Log in to the registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish
+        if: github.event_name == 'push'
+        run: scripts/ci-images.sh publish ci
