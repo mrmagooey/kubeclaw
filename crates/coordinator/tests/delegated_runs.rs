@@ -477,3 +477,42 @@ async fn a_waiting_agent_run_shows_no_pending_approval_id_on_list_or_get() {
         );
     }
 }
+
+/// After the parked request is decided, the owner's view names it in `last_approval`; the delegate's list and get never carry the key.
+#[tokio::test]
+async fn a_decided_approval_is_the_owners_last_approval_and_never_the_delegates() {
+    let w = world().await;
+    w.grant("bob", "alice", &[Scope::RunsRead]).await;
+    let (run, approval) = dh::park_run_rows(&w.pool, "alice", ARGS_MARKER).await;
+    sqlx::query(
+        "UPDATE approval_request SET state = 'denied', resolution = 'api', decided_at = now(), channel_code_hash = NULL, \
+         owner_subject = NULL WHERE id = $1",
+    )
+    .bind(approval)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_run SET status = 'completed', ended_at = now(), parked_call = NULL WHERE id = $1")
+        .bind(run)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+
+    // The twin: the owner sees how the request ended.
+    let (status, own) = w.get("alice", &format!("/v1/agent-runs/{run}")).await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(
+        (own["last_approval"]["id"].as_str(), own["last_approval"]["outcome"].as_str()),
+        (Some(approval.to_string().as_str()), Some("denied")),
+        "{own}"
+    );
+
+    let (status, list) = w.get("bob", "/v1/delegated/runs").await;
+    assert_eq!(status, 200, "{list}");
+    let (status, one) = w.get("bob", &format!("/v1/delegated/runs/{run}")).await;
+    assert_eq!(status, 200, "{one}");
+    for (what, v) in [("list", &items(&list)[0]), ("get", &one)] {
+        assert!(v.get("last_approval").is_none(), "{what}: {v}");
+        assert!(!v.to_string().contains(&approval.to_string()), "{what}: {v}");
+    }
+}
