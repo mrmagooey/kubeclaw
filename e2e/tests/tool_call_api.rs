@@ -46,6 +46,7 @@ const BOUND_PREFIX: &str = "tcb-";
 const IN_SCOPE_TOOL: &str = "scope_get";
 const OTHER_TOOL: &str = "scope_get_other";
 const UPSTREAM_HOST: &str = "echo-upstream.kubeclaw-e2e.svc.cluster.local";
+const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 const OUT_OF_SCOPE_NOTE: &str = "destination outside the task's target scope";
 
 fn op(admin: &AdminSession, args: &[&str], stdin: Option<&str>) -> Result<String> {
@@ -621,9 +622,20 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     Ok(())
 }
 
+/// The first line of a `psql -tAc` answer to a statement with `RETURNING` (the command tag follows the row).
+fn returning(sql: &str) -> Result<String> {
+    Ok(psql_scalar(sql)?
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string())
+}
+
 /// A running `echo` capability task of `owner` with the external id `ext` and a target scope naming the echo upstream only; its id.
 fn fixture_task(owner: &str, ext: &str) -> Result<String> {
-    let id = psql_scalar(&format!(
+    // `psql -tAc` prints the command tag after a RETURNING row: the id is the first line.
+    let id = returning(&format!(
         "INSERT INTO task (source, capability, external_id, external_key, principal, channel_instance_id, conversation_ref, \
             origin_turn_id, description, deadline_at) \
          VALUES ('capability', 'echo', '{ext}', '{}', '{owner}', '{API_INSTANCE}', 'tcb', 'tcb', 'task-bound call e2e', \
@@ -674,12 +686,15 @@ fn a_task_bound_call_runs_in_the_tasks_scope_for_its_subject() -> Result<()> {
     // ---- the integration user, its grants and the API channel's ceiling ----
     let in_scope = format!("{IN_SCOPE_TOOL}:tool-http-get:e2e:echo-credentialed");
     let other = format!("{OTHER_TOOL}:tool-http-get:e2e:scope-other");
+    // The engagement's capability must declare `uses.tasks`, or the task sweep cancels its tasks (`tasks_undeclared`).
     seed_e2e_fixture_with_capability_and(
         SEED_INSTANCE,
         USER,
         &["api:tool_calls", "task_call:echo"],
-        &[],
+        &[("echo", ECHO_ENDPOINT, &[])],
         &[
+            "--capability-uses",
+            r#"echo:{"tasks":true}"#,
             "--register-tool",
             &in_scope,
             "--grant-tool",
@@ -790,7 +805,7 @@ fn a_task_bound_call_runs_in_the_tasks_scope_for_its_subject() -> Result<()> {
 
     // ---- the subject and its engagement ----
     let subject_name = unique("tcb-subject");
-    let subject = psql_scalar(&format!(
+    let subject = returning(&format!(
         "INSERT INTO \"user\" (username, status) VALUES ('{subject_name}', 'active') RETURNING id"
     ))?;
     let ext = unique(&format!("{BOUND_PREFIX}eng"));
