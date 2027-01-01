@@ -67,6 +67,7 @@ pub(crate) fn warm_fingerprint(
                 crate::jobs::k8s::scope_policy::scope_hash(scope, &[])
             )
         }
+        // unscoped: a profile pod started for an unscoped call carries the profile posture and no scope
         ScopeClaim::Unscoped => format!("{entry_fingerprint}|egress:{posture}"),
     }
 }
