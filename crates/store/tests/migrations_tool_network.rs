@@ -1,5 +1,5 @@
 //! Migration 0135 (docs/specs/2026-10-26-v2-egress-profiles.md, amendment 2027-01-01): `tool_manifest.network`, a tool's declared
-//! need for an operator egress profile, and its round trip through the registry readers.
+//! need for an operator egress profile, as the registry writers store it and the readers return it.
 use kubeclaw_store::registry::{
     get_tool, list_tools, put_tool, tool_network_from_db, ToolManifest, ToolNetwork,
 };
