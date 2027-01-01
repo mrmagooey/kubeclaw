@@ -209,6 +209,9 @@ spec:
     - podSelector:
         matchLabels:
           kubeclaw.io/admin-client: "true"
+{{- with .Values.coordinator.adminClients }}
+{{- toYaml . | nindent 4 }}
+{{- end }}
     ports:
     - port: 9002
       protocol: TCP

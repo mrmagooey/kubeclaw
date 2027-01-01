@@ -78,6 +78,7 @@ cat >"$T/rows.want" <<'ROWS'
 27 broker-resources
 28 exports-env
 29 exports-egress
+30 admin-client-peers
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -102,7 +103,7 @@ import glob, re, sys
 allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
-    r"|with \.Values\.coordinator\.extraEnv|range \.|\.(?:name|value) \| quote"
+    r"|with \.Values\.coordinator\.(?:extraEnv|adminClients)|range \.|\.(?:name|value) \| quote"
     r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
     r"|\. \| quote"
     r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.(?:envoy\.)?resources \| nindent 10"
@@ -196,6 +197,8 @@ else
     --set broker.publicHttpsEgress=true --set coordinator.model=m; check "helm template (extraEnv, publicHttpsEgress)" $?
   printf 'broker:\n  extraEgress:\n    - to:\n        - ipBlock: {cidr: 203.0.113.10/32}\n      ports:\n        - {protocol: TCP, port: 8443}\n' >"$T/egress.yaml"
   render egress -f "$T/egress.yaml"; check "helm template (extraEgress only)" $?
+  render adminpeers --set 'coordinator.adminClients[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=ops' \
+    --set-string 'coordinator.adminClients[0].podSelector.matchLabels.kubeclaw\.io/admin-client=true'; check "helm template (coordinator.adminClients)" $?
   # the guards: each of these must FAIL the render with its message
   fails() { local name="$1" want="$2"; shift 2; if helm template kubeclaw "$C" -n kubeclaw "$@" >/dev/null 2>"$T/f-$name.err"; then bad "helm template must fail: $name"; else grep -q -- "$want" "$T/f-$name.err"; check "helm template fails: $name" $?; fi; }
   fails extraenv-reserved 'KUBECLAW_NAMESPACE is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_NAMESPACE --set coordinator.extraEnv[0].value=x
@@ -621,6 +624,19 @@ check("extraEgress alone renders the policy with exactly the given rule and no 4
       eg["NetworkPolicy/kubeclaw/broker-egress-extra"]["spec"]["egress"] == [{"to": [{"ipBlock": {"cidr": "203.0.113.10/32"}}], "ports": [{"protocol": "TCP", "port": 8443}]}],
       str(eg.get("NetworkPolicy/kubeclaw/broker-egress-extra")))
 check("the generated broker-egress policy is untouched by those values", ex["NetworkPolicy/kubeclaw/broker-egress"] == d["NetworkPolicy/kubeclaw/broker-egress"])
+
+# coordinator.adminClients
+def admin_rule(o):
+    rules = [r for r in o["NetworkPolicy/kubeclaw/coordinator-gateway-ingress"]["spec"]["ingress"] if r.get("ports") == [{"port": 9002, "protocol": "TCP"}]]
+    return rules[0] if len(rules) == 1 else None
+same_ns = {"podSelector": {"matchLabels": {"kubeclaw.io/admin-client": "true"}}}
+check("default: the 9002 rule admits one peer, the labelled pods of this namespace", admin_rule(d) == {"from": [same_ns], "ports": [{"port": 9002, "protocol": "TCP"}]}, str(admin_rule(d)))
+ap = load("adminpeers")
+check("adminClients: the 9002 rule gains the listed peer, both selectors in ONE peer, after the same-namespace one",
+      (admin_rule(ap) or {}).get("from") == [same_ns, {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ops"}},
+                                                      "podSelector": {"matchLabels": {"kubeclaw.io/admin-client": "true"}}}], str(admin_rule(ap)))
+check("adminClients: only coordinator-gateway-ingress differs from the default",
+      set(ap) == set(d) and {k for k in d if ap[k] != d[k]} == {"NetworkPolicy/kubeclaw/coordinator-gateway-ingress"})
 
 # the README's minimal values
 mi = load("minimal")

@@ -230,7 +230,7 @@ can be set on a chart install. A name the chart already sets on the coordinator 
 **The API server's port.** The chart lets the coordinator and the two resolvers reach the API server through two rules: a NetworkPolicy rule for TCP 443 to `network.kubeAPIServerIP` (the `kubernetes` Service address) and a CiliumNetworkPolicy rule to the entity `kube-apiserver`, which names no port. A policy is applied after the Service address is translated to the API server's own address and port (8443 on minikube, 6443 on kubeadm clusters, 443 on most managed clusters), so the entity rule is the one that admits the connection, and the port is not a chart value. A capability chart of your own that calls the Kubernetes API needs the same: egress to the API server's real address and port (`kubectl get endpointslice -l kubernetes.io/service-name=kubernetes`) or, on Cilium, `toEntities: [kube-apiserver]`. A rule for 443 to the Service address alone is not enough. The chart renders no capability workload, so it has no `dnsConfig` or `hostAliases` values for one: those are fields of the capability chart's own pod spec (author guide 5h, "The network").
 
 **Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
-(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
+(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), admin clients in other namespaces (`coordinator.adminClients`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
 are not values: use your own kustomize overlay on `deploy/overlays/production` or a Helm post-renderer. **Uninstall:** `helm uninstall kubeclaw -n kubeclaw`
 leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not delete the namespace; remove them yourself when you mean to
 ([Uninstall](#uninstall)).
@@ -2446,6 +2446,11 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
    `app: coordinator` on TCP 9002 (and cluster DNS). `kubectl port-forward` reaches the pod through the kubelet, is not
    subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
    so keep pod-create permission in this namespace narrow.
+
+   **Admin clients in another namespace.** The shipped rule admits only pods of the coordinator's namespace. With the chart,
+   list more peers in `coordinator.adminClients` (for example a `namespaceSelector` and the `kubeclaw.io/admin-client`
+   `podSelector` in ONE peer); on the kustomize path, patch `coordinator-gateway-ingress` in your overlay. Whoever can create
+   or label pods in a namespace you list can then reach 9002, so list narrow peers.
 
    **Independent adapters (9000/9001).** An adapter that does not carry `kubeclaw.io/workload: "true"` (see "Deploying an
    out-of-tree adapter") must carry `kubeclaw.io/coordinator-client: "true"` on its pod template, or the coordinator refuses its

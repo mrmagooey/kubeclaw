@@ -272,6 +272,10 @@ BROKER_PROBES = (
 )
 
 
+# coordinator.adminClients: more NetworkPolicy peers of the admin listener's (9002) ingress rule, appended to its `from`.
+ADMIN_PEERS = "{{- with .Values.coordinator.adminClients }}\n{{- toYaml . | nindent 4 }}\n{{- end }}\n"
+
+
 def _row(name, pattern, repl, count, kind=None, flags=re.M):
     return {"name": name, "re": re.compile(pattern, flags), "repl": repl, "count": count, "kind": kind}
 
@@ -421,6 +425,14 @@ TABLE = [
         "29 exports-egress",
         r"(^  name: coordinator-egress\n(?:.*\n)*?)(?=  podSelector:\n)",
         lambda m: m.group(1) + EXPORT_EGRESS,
+        1,
+        kind="NetworkPolicy",
+    ),
+    # coordinator.adminClients: renders nothing while the list is empty (the default).
+    _row(
+        "30 admin-client-peers",
+        r'(          kubeclaw\.io/admin-client: "true"\n)(?=    ports:\n    - port: 9002\n)',
+        lambda m: m.group(1) + ADMIN_PEERS,
         1,
         kind="NetworkPolicy",
     ),

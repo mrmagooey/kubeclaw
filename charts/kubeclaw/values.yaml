@@ -38,6 +38,13 @@ coordinator:
   extraEnv: []
   #  - name: KUBECLAW_AGENT_RUN_API
   #    value: "true"
+  # More peers admitted to the admin listener (TCP 9002) besides pods labelled kubeclaw.io/admin-client=true in this namespace: a list
+  # of NetworkPolicy peers (podSelector / namespaceSelector / ipBlock), appended to the 9002 rule of coordinator-gateway-ingress. One
+  # peer with both selectors is an AND (pods with that label in those namespaces); two peers are an OR. Whoever can create or label
+  # pods in a namespace you list can reach 9002, so list narrow peers.
+  adminClients: []
+  #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ops}}
+  #    podSelector: {matchLabels: {kubeclaw.io/admin-client: "true"}}
   # Active/active coordinators (KUBECLAW_COORDINATOR_MODE=active). Off renders the single-replica, Recreate Deployment unchanged.
   # On renders `replicas` coordinators with a RollingUpdate strategy (maxSurge 1, maxUnavailable 0), the drain window, the pod IP
   # (KUBECLAW_POD_IP), topology spread across nodes (ScheduleAnyway), a PodDisruptionBudget (maxUnavailable 1) and the peer rules in
