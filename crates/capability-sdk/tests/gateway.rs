@@ -11,8 +11,8 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use kubeclaw_capability_sdk::{
-    AgentRuns, GatewayError, ListRuns, ListTasks, Notice, NoticeStatus, Notices, StartRun,
-    TaskDelegation, Tasks, MAX_GATEWAY_BODY_BYTES,
+    AgentRuns, GatewayError, LastApproval, ListRuns, ListTasks, Notice, NoticeStatus, Notices,
+    StartRun, TaskDelegation, Tasks, MAX_GATEWAY_BODY_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -624,6 +624,40 @@ async fn run_view_pending_approval_id_present_absent_and_null() {
     assert_eq!(null.pending_approval_id, None);
     // The field is a known field now, so it is not kept in `extra`.
     assert!(!null.extra.contains_key("pending_approval_id"));
+}
+
+#[tokio::test]
+async fn run_view_last_approval_present_absent_and_null() {
+    let (fake, url) = serve().await;
+    let d = delegation(&fake, &url).await;
+    let runs = AgentRuns::new(http(), &url);
+    fake.push(minted("d-1", 900));
+    let mut decided = run_json("r-1", "completed", true);
+    decided["last_approval"] =
+        json!({"id": "a-1", "outcome": "refused", "decided_at": "2027-01-01T00:00:00Z"});
+    fake.push(reply(200, decided));
+    fake.push(reply(200, run_json("r-1", "running", false)));
+    let mut null = run_json("r-1", "running", false);
+    null["last_approval"] = Value::Null;
+    fake.push(reply(200, null));
+
+    let got = runs.get(&d, "r-1", None).await.unwrap();
+    assert_eq!(
+        got.last_approval,
+        Some(LastApproval {
+            id: "a-1".into(),
+            outcome: "refused".into(),
+            decided_at: "2027-01-01T00:00:00Z".into()
+        })
+    );
+    assert_eq!(
+        runs.get(&d, "r-1", None).await.unwrap().last_approval,
+        None,
+        "absent: an older coordinator"
+    );
+    let null = runs.get(&d, "r-1", None).await.unwrap();
+    assert_eq!(null.last_approval, None);
+    assert!(!null.extra.contains_key("last_approval"));
 }
 
 #[tokio::test]

@@ -209,6 +209,12 @@ spec:
     - podSelector:
         matchLabels:
           kubeclaw.io/admin-client: "true"
+{{- with .Values.coordinator.adminClients }}
+{{- if not (kindIs "slice" .) }}
+{{- fail "coordinator.adminClients must be a list of NetworkPolicy peers" }}
+{{- end }}
+{{- toYaml . | nindent 4 }}
+{{- end }}
     ports:
     - port: 9002
       protocol: TCP

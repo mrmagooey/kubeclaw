@@ -73,7 +73,12 @@ case "$name" in
         for entry in $SHIM_CONTAINERS; do
           if [ "${entry%%=*}" = "$last" ]; then
             # the network a container is attached to: SHIM_CONTAINER_NET, else the profile's own
-            case "$*" in *NetworkSettings*) echo "${SHIM_CONTAINER_NET:-$SHIM_PROFILE} " ;; *) echo "${entry#*=}" ;; esac
+            # a container `docker start`ed through this shim (listed in SHIM_STARTED) answers Running=true from then on
+            case "$*" in
+              *NetworkSettings*) echo "${SHIM_CONTAINER_NET:-$SHIM_PROFILE} " ;;
+              *State.Running*) if grep -qx "$last" "$SHIM_STARTED" 2>/dev/null; then echo true; else echo "${entry#*=}"; fi ;;
+              *) echo "${entry#*=}" ;;
+            esac
             exit 0
           fi
         done
@@ -87,6 +92,8 @@ case "$name" in
           *) unexpected "$@" ;;
         esac ;;
       rm) ;;
+      # cluster-refresh.sh starting a stopped fixture (SHIM_DOCKER_START_FAIL: the start fails)
+      start) [ -z "$SHIM_DOCKER_START_FAIL" ] || exit 1; echo "$2" >> "$SHIM_STARTED" ;;
       # cilium-kernel-compat.sh --check-statistic-host: the cached kicbase image (none with SHIM_NO_KICBASE), then the probe container.
       images) [ -n "$SHIM_NO_KICBASE" ] || echo 0123456789ab ;;
       run)
@@ -167,7 +174,8 @@ impl Sandbox {
             .env("SHIM_NAMESPACES", HARNESS_NS)
             .env("SHIM_CONTAINERS", "")
             .env("SHIM_NETWORKS", "bridge=172.17.0.0/16 kubeclaw-local=192.168.59.0/24,fd00::/64")
-            .env("SHIM_APPLIED", self.dir.join("applied.yaml"));
+            .env("SHIM_APPLIED", self.dir.join("applied.yaml"))
+            .env("SHIM_STARTED", self.dir.join("started"));
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -935,6 +943,77 @@ fn refresh_refuses_a_foreign_namespace_and_a_missing_fixture() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("not running on kc-s2's network"), "{}", stderr(&out));
     assert!(!sb.log().contains("docker rm") && !sb.log().contains("docker build"), "{}", sb.log());
+
+    // A STOPPED fixture on another profile's network is not this profile's to start: still refused, nothing started.
+    let sb = Sandbox::new();
+    let out = sb.run(
+        "cluster-refresh.sh",
+        &[
+            ("KUBECLAW_E2E_PROFILE", "kc-s2"),
+            ("SHIM_PROFILE", "kc-s2"),
+            ("SHIM_CONTAINERS", "range-target-ext=false tcp-echo-ext=true ergo-ext=true acme-https-ext=true"),
+            ("SHIM_CONTAINER_NET", "kubeclaw-e2e"),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("range-target-ext is not running"), "{}", stderr(&out));
+    assert!(!sb.log().contains("docker start"), "{}", sb.log());
+}
+
+const ONE_FIXTURE_STOPPED: &str = "range-target-ext=true tcp-echo-ext=false ergo-ext=true acme-https-ext=true";
+
+/// A fixture that exists on the profile's network but is stopped (a host reboot) is started, not refused. Two replicas on a
+/// kernel lacking the statistic match make the run stop at the next check, before any build (three would be refused earlier:
+/// the HA profile is fixture-less).
+#[test]
+fn refresh_starts_a_stopped_fixture_on_its_network() {
+    let sb = Sandbox::new();
+    let ca = with_ca(&sb);
+    let out = sb.run(
+        "cluster-refresh.sh",
+        &[
+            ("SHIM_CONTAINERS", ONE_FIXTURE_STOPPED),
+            ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "2"),
+            ("SHIM_NO_STATISTIC", "1"),
+            ("KUBECLAW_E2E_ACME_TLS_DIR", &ca),
+        ],
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(!err.contains("does not recreate fixtures"), "{err}");
+    assert!(err.contains("REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS=2 needs the statistic match"), "{err}");
+    let log = sb.log();
+    assert!(log.contains("docker start tcp-echo-ext"), "{log}");
+    assert!(!log.contains("docker build"), "{log}");
+}
+
+#[test]
+fn refresh_refuses_a_fixture_that_will_not_start() {
+    let sb = Sandbox::new();
+    let ca = with_ca(&sb);
+    let out = sb.run(
+        "cluster-refresh.sh",
+        &[("SHIM_CONTAINERS", ONE_FIXTURE_STOPPED), ("SHIM_DOCKER_START_FAIL", "1"), ("KUBECLAW_E2E_ACME_TLS_DIR", &ca)],
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("tcp-echo-ext is not running") && err.contains("docker start failed"), "{err}");
+    let log = sb.log();
+    assert!(log.contains("docker start tcp-echo-ext"), "{log}");
+    assert!(!log.contains("docker build"), "{log}");
+}
+
+#[test]
+fn refresh_dry_run_plans_the_start_of_a_stopped_fixture() {
+    let sb = Sandbox::new();
+    let ca = with_ca(&sb);
+    let out = sb.run(
+        "cluster-refresh.sh",
+        &[("KUBECLAW_E2E_DRY_RUN", "1"), ("SHIM_CONTAINERS", ONE_FIXTURE_STOPPED), ("KUBECLAW_E2E_ACME_TLS_DIR", &ca)],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("DRY-RUN would: docker start tcp-echo-ext (stopped host fixture)"), "{}", stdout(&out));
+    assert!(!sb.log().contains("docker start"), "{}", sb.log());
 }
 
 #[test]

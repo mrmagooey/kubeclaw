@@ -357,8 +357,8 @@ fn base_view(run: &ApiRun, user: &Value) -> serde_json::Map<String, Value> {
     m
 }
 
-/// An item of the list (pub: the docs test derives the documented keys from it): the view without `task`, `result`, `result_source` and
-/// `pending_approval_id`.
+/// An item of the list (pub: the docs test derives the documented keys from it): the view without `task`, `result`, `result_source`,
+/// `pending_approval_id` and `last_approval`.
 pub fn list_item(run: &ApiRun, user: &Value) -> Value {
     Value::Object(base_view(run, user))
 }
@@ -376,8 +376,14 @@ pub(crate) async fn run_view(
         text,
         source,
         pending,
+        last_approval,
+        job_name: _,
     } = run_result(state, run).await?;
     v.insert("pending_approval_id".into(), json!(pending));
+    v.insert(
+        "last_approval".into(),
+        super::run_view::last_approval_json(last_approval.as_ref()),
+    );
     v.insert("result".into(), json!(text));
     v.insert("result_source".into(), json!(source));
     Ok(Value::Object(v))
@@ -390,6 +396,11 @@ pub(crate) struct RunResult {
     /// `task` or `preview`, with `text`.
     pub source: Option<&'static str>,
     pub pending: Option<Uuid>,
+    /// The run's most recent approval request that is no longer pending (`None` for a run that cannot park).
+    pub last_approval: Option<kubeclaw_store::approval_request::LastApproval>,
+    /// The Job name a direct tool call was registered under at dispatch (`None` for an agent run, before dispatch, and after the
+    /// registration was pruned). The Job itself may not exist (its creation failed, or the runner is not Kubernetes).
+    pub job_name: Option<String>,
 }
 
 async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, AdminError> {
@@ -398,6 +409,22 @@ async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, Admin
         agent_run::pending_approval_id(&state.pool, r.id)
             .await
             .map_err(internal)?
+    } else {
+        None
+    };
+    let last_approval = if r.approval_reachable {
+        kubeclaw_store::approval_request::last_decided_for_runs(&state.pool, &[r.id])
+            .await
+            .map_err(internal)?
+            .remove(&r.id)
+    } else {
+        None
+    };
+    let job_name = if super::run_view::kind(r) == "tool_call" {
+        kubeclaw_store::egress::job_of_run(&state.pool, r.id, r.principal)
+            .await
+            .map_err(internal)?
+            .map(|(job, tool, turn)| crate::jobs::k8s::tool_job_name(&tool, &turn, job))
     } else {
         None
     };
@@ -418,6 +445,8 @@ async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, Admin
         text,
         source,
         pending,
+        last_approval,
+        job_name,
     })
 }
 
@@ -427,6 +456,7 @@ pub fn fresh_view(run: &ApiRun, user: &Value) -> Value {
     let mut v = base_view(run, user);
     v.insert("task".into(), json!(run.row.task_text));
     v.insert("pending_approval_id".into(), Value::Null);
+    v.insert("last_approval".into(), Value::Null);
     v.insert("result".into(), Value::Null);
     v.insert("result_source".into(), Value::Null);
     Value::Object(v)

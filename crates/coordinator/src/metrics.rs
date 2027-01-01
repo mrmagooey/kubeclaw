@@ -146,6 +146,7 @@ mod tests {
             ("kubeclaw_egress_tag_wait_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),
             ("kubeclaw_llm_request_seconds", "histogram"),
+            ("kubeclaw_tool_call_seconds", "histogram"),
             ("kubeclaw_llm_fallbacks_total", "counter"),
             ("kubeclaw_llm_tokens_total", "counter"),
             ("kubeclaw_llm_cost_microusd_total", "counter"),

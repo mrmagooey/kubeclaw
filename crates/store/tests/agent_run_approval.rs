@@ -1843,3 +1843,63 @@ async fn a_conversation_erase_audits_the_parked_requests_it_cancels() {
         vec![(Some(w.user), "approval:mail__send".into(), "deny".into(), "cancelled".into(), Some("channel:c1".into()), Some(run))]
     );
 }
+
+/// One approval request of `run` inserted as stored: `state`, created `age_min` minutes ago, decided (when not pending) `age_min - 1`
+/// minutes ago, expiring at `expires_in_min` from now.
+async fn raw_request(w: &World, run: Uuid, state: &str, age_min: i64, expires_in_min: i64) -> Uuid {
+    let id = Uuid::new_v4();
+    let decided = (state != "pending").then(|| Utc::now() - Dur::minutes(age_min - 1));
+    let resolution = match state {
+        "pending" => None,
+        "refused" => Some("repeat_declined"),
+        "expired" => Some("timeout"),
+        _ => Some("api"),
+    };
+    sqlx::query(
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, \
+         arguments_sha256, expires_at, agent_run_id, parked, state, resolution, decided_at, created_at) \
+         VALUES ($1, $2, 'bg-turn', 'c1', 'room', 'mail__send', '{}'::jsonb, '[]'::jsonb, $3, $4, $5, true, $6, $7, $8, $9)",
+    )
+    .bind(id)
+    .bind(w.user)
+    .bind(DIGEST)
+    .bind(Utc::now() + Dur::minutes(expires_in_min))
+    .bind(run)
+    .bind(state)
+    .bind(resolution)
+    .bind(decided)
+    .bind(Utc::now() - Dur::minutes(age_min))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn last_decided_for_runs_reads_the_newest_request_that_is_no_longer_pending() {
+    let w = world().await;
+    let owner = Uuid::new_v4();
+    let (decided_run, _) = claimed(&w, owner).await;
+    let (stale_run, _) = claimed(&w, owner).await;
+    let (pending_run, _) = claimed(&w, owner).await;
+    let (refused_run, _) = claimed(&w, owner).await;
+    let (quiet_run, _) = claimed(&w, owner).await;
+
+    raw_request(&w, decided_run, "approved", 30, 60).await;
+    let denied = raw_request(&w, decided_run, "denied", 20, 60).await;
+    // A stale pending row (past expires_at) reads as expired, decided at its expiry.
+    let stale = raw_request(&w, stale_run, "pending", 40, -5).await;
+    raw_request(&w, pending_run, "pending", 10, 30).await;
+    let refused = raw_request(&w, refused_run, "refused", 5, 30).await;
+
+    let got = ar::last_decided_for_runs(&w.pool, &[decided_run, stale_run, pending_run, refused_run, quiet_run]).await.unwrap();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!((got[&decided_run].id, got[&decided_run].outcome.as_str()), (denied, "denied"));
+    assert_eq!((got[&stale_run].id, got[&stale_run].outcome.as_str()), (stale, "expired"));
+    let expires: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM approval_request WHERE id = $1").bind(stale).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(got[&stale_run].decided_at, expires);
+    assert_eq!((got[&refused_run].id, got[&refused_run].outcome.as_str()), (refused, "refused"));
+    assert!(!got.contains_key(&pending_run) && !got.contains_key(&quiet_run), "{got:?}");
+    assert!(ar::last_decided_for_runs(&w.pool, &[]).await.unwrap().is_empty());
+}

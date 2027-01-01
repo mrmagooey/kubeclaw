@@ -626,13 +626,14 @@ fn build_schemas() -> Map<String, Value> {
         vec![
             ("task", string()),
             ("pending_approval_id", nullable(uuid())),
+            ("last_approval", last_approval()),
             ("result", nullable(string())),
             ("result_source", nullable(enum_of(&["task", "preview"]))),
         ],
     );
     put(
         "DelegatedAgentRun",
-        without(&full, &["pending_approval_id"]),
+        without(&full, &["pending_approval_id", "last_approval"]),
     );
     put("AgentRun", full);
     put("ToolCallItem", tool_call_item());
@@ -643,6 +644,8 @@ fn build_schemas() -> Map<String, Value> {
             vec![
                 ("arguments", any()),
                 ("pending_approval_id", nullable(uuid())),
+                ("last_approval", last_approval()),
+                ("job_name", nullable(string())),
                 ("is_error", nullable(boolean())),
                 ("result", nullable(string())),
                 ("truncated", boolean()),
@@ -688,4 +691,16 @@ pub fn security_schemes() -> Value {
             "description": "`Authorization: Bearer <token>`. The token is a login session token (`POST /v1/session`, one hour, ended by logout or a password change) or an API key (`kcak_...`, `POST /v1/api-keys`). An API key authenticates as its user with exactly that user's grants; a key created with `approvals: true` may also use the approvals routes, a key created with `tools` reaches only `/v1/tool-calls*`, `GET /v1/session`, `GET /v1/tools` and this document. Routes marked session-only answer `403 session_required` to a key. The listener sets and reads no cookie."
         }
     })
+}
+
+/// `last_approval` of a run view: the run's most recent approval request that is no longer pending, or `null`.
+fn last_approval() -> Value {
+    nullable(obj(vec![
+        ("id", uuid()),
+        (
+            "outcome",
+            enum_of(&["approved", "denied", "expired", "cancelled", "refused"]),
+        ),
+        ("decided_at", ts()),
+    ]))
 }

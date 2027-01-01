@@ -751,6 +751,10 @@ fn build_gateway_state(
     large_reads: &Arc<tokio::sync::Semaphore>,
     token_reviewer: Arc<dyn crate::gateway::token_review::TokenReviewer>,
 ) -> anyhow::Result<Arc<crate::gateway::GatewayState>> {
+    // Each gateway route has its own model allow-list; say which is in force.
+    for line in config.gateway.model_lines(&deps.model) {
+        tracing::info!("{line}");
+    }
     Ok(Arc::new(
         crate::gateway::GatewayState::try_new(
             deps.pool.clone(),

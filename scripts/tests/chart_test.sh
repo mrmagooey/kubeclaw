@@ -78,6 +78,10 @@ cat >"$T/rows.want" <<'ROWS'
 27 broker-resources
 28 exports-env
 29 exports-egress
+30 admin-client-peers
+31 coordinator-mounts
+32 coordinator-volumes
+33 egress-profiles-env
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -93,7 +97,7 @@ cp -r charts/kubeclaw "$T/mut2"; echo 'kind: X' >"$T/mut2/templates/extra.yaml"
 cp -r charts/kubeclaw "$T/mut3"; echo '# hand' >>"$T/mut3/templates/bootstrap-job.yaml"
 "${GEN[@]}" --check --chart-dir "$T/mut3" >/dev/null 2>&1; check "bootstrap-job.yaml is hand-written and ignored by --check" $?
 "${GEN[@]}" --out "$T/regen" >/dev/null 2>&1
-diff -r -x bootstrap-job.yaml -x broker-egress-extra.yaml -x broker-envoy.yaml -x coordinator-pdb.yaml -x _helpers.tpl -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
+diff -r -x bootstrap-job.yaml -x broker-egress-extra.yaml -x broker-envoy.yaml -x coordinator-egress-profiles.yaml -x coordinator-pdb.yaml -x _helpers.tpl -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
 
 # ---- the committed templates ----
 grep -rn '10\.96\.\|10\.244\.\|REGISTRY/\|CHANGEME' charts/kubeclaw/templates >/dev/null; [ "$?" = 1 ]; check "no Service-CIDR, Pod-CIDR, REGISTRY or CHANGEME literal in the templates" $?
@@ -102,18 +106,23 @@ import glob, re, sys
 allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
-    r"|with \.Values\.coordinator\.extraEnv|range \.|\.(?:name|value) \| quote"
-    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
+    r"|with \.Values\.coordinator\.(?:extraEnv|adminClients|extraVolumes|extraVolumeMounts)|range \."
+    r"|if not \(kindIs \"slice\" \.\)"
+    r"|fail \"coordinator\.(?:adminClients must be a list of NetworkPolicy peers|extraVolumes must be a list of volume objects"
+    r"|extraVolumeMounts must be a list of volumeMount objects)\"|\.(?:name|value) \| quote"
+    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)"
+    r"|if and \$\.Values\.coordinator\.egressProfiles \(eq \.name \"KUBECLAW_EGRESS_PROFILES_PATH\"\)"
+    r"|fail \"coordinator\.extraEnv: KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator\.egressProfiles\"|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
     r"|\. \| quote"
     r"|if eq \.Values\.broker\.dataPlane \"envoy\"|toYaml \.Values\.broker\.(?:envoy\.)?resources \| nindent 10"
     r"|\.Values\.broker\.envoy\.image\.(?:repository|tag)"
-    r"|if \.Values\.coordinator\.(?:ha|exports)\.enabled|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
+    r"|if \.Values\.coordinator\.(?:ha|exports)\.enabled|if \.Values\.coordinator\.egressProfiles|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
     r"|add \(include \"kubeclaw\.coordinator\.drain\" \. \| int\) 45"
     r"|include \"kubeclaw\.broker\.(?:podBinding|jobRegistryGrace)\" \. \| quote"
     r"|required \"coordinator\.exports\.[A-Za-z0-9.]+ is required when coordinator\.exports\.enabled\" \.Values\.coordinator\.exports\.[A-Za-z0-9.]+ \| quote"
     r"|\.Values\.coordinator\.exports\.(?:credentialsSecret \| quote|egress\.port \| int|[A-Za-z]+ \| int64 \| quote)"
     r"|with \.Values\.coordinator\.exports\.(?:s3\.prefix|egress\.cidr|egress\.to)|if not \(or \.Values\.coordinator\.exports\.egress\.cidr \.Values\.coordinator\.exports\.egress\.to\)"
-    r"|fail \"coordinator\.exports\.egress\.cidr or coordinator\.exports\.egress\.to is required when coordinator\.exports\.enabled\"|toYaml \. \| nindent 4"
+    r"|fail \"coordinator\.exports\.egress\.cidr or coordinator\.exports\.egress\.to is required when coordinator\.exports\.enabled\"|toYaml \. \| nindent (?:4|6|8)"
     r"|if ne \(toString \.Values\.coordinator\.exports\.[A-Za-z]+\) \"\""
     r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
@@ -121,7 +130,7 @@ allowed = re.compile(
 )
 bad = []
 for f in sorted(glob.glob("charts/kubeclaw/templates/*.yaml")):
-    if f.endswith(("bootstrap-job.yaml", "broker-egress-extra.yaml", "broker-envoy.yaml", "coordinator-pdb.yaml")):
+    if f.endswith(("bootstrap-job.yaml", "broker-egress-extra.yaml", "broker-envoy.yaml", "coordinator-egress-profiles.yaml", "coordinator-pdb.yaml")):
         continue
     for m in re.finditer(r"\{\{.*?\}\}", open(f).read()):
         if not allowed.match(m.group(0)):
@@ -130,7 +139,7 @@ print("\n".join(bad))
 PY
 ! grep -q . "$T/actions"; check "the generated templates hold only the table's actions" $?
 grep -q . "$T/actions" && sed 's/^/       /' "$T/actions"
-n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v 'bootstrap-job\|broker-egress-extra\|broker-envoy\|coordinator-pdb') | wc -l)"
+n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v 'bootstrap-job\|broker-egress-extra\|broker-envoy\|coordinator-egress-profiles\|coordinator-pdb') | wc -l)"
 [ "$n" = 40 ]; check "40 generated objects (the render's 41 minus the Namespace): $n" $?
 grep -q '^kind: Namespace' charts/kubeclaw/templates/*.yaml; [ "$?" = 1 ]; check "no Namespace object in the chart" $?
 head -1 charts/kubeclaw/templates/deployments.yaml | grep -q 'DO NOT EDIT'; check "generated files carry the DO NOT EDIT header" $?
@@ -196,6 +205,14 @@ else
     --set broker.publicHttpsEgress=true --set coordinator.model=m; check "helm template (extraEnv, publicHttpsEgress)" $?
   printf 'broker:\n  extraEgress:\n    - to:\n        - ipBlock: {cidr: 203.0.113.10/32}\n      ports:\n        - {protocol: TCP, port: 8443}\n' >"$T/egress.yaml"
   render egress -f "$T/egress.yaml"; check "helm template (extraEgress only)" $?
+  render adminpeers --set 'coordinator.adminClients[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=ops' \
+    --set-string 'coordinator.adminClients[0].podSelector.matchLabels.kubeclaw\.io/admin-client=true'; check "helm template (coordinator.adminClients)" $?
+  printf 'coordinator:\n  extraVolumes: [{name: cap-ca, secret: {secretName: capability-ca, defaultMode: 288}}]\n  extraVolumeMounts: [{name: cap-ca, mountPath: /etc/kubeclaw/capability-ca, readOnly: true}]\n  extraEnv: [{name: KUBECLAW_CAPABILITY_CA_BUNDLE, value: /etc/kubeclaw/capability-ca/ca.pem}]\n' >"$T/extravols.yaml"
+  render extravols -f "$T/extravols.yaml"; check "helm template (coordinator.extraVolumes, extraVolumeMounts)" $?
+  printf '{"profiles": [{"name": "scan", "tools": [{"name": "nmap_scan", "image": "registry.example/nmap@sha256:%s"}], "dns": "cluster"}]}\n' \
+    "$(printf 'a%.0s' $(seq 64))" >"$T/profiles.json"
+  render egressprof --set-file coordinator.egressProfiles="$T/profiles.json"; check "helm template (coordinator.egressProfiles)" $?
+  render egressvols --set-file coordinator.egressProfiles="$T/profiles.json" -f "$T/extravols.yaml"; check "helm template (egressProfiles with extraVolumes)" $?
   # the guards: each of these must FAIL the render with its message
   fails() { local name="$1" want="$2"; shift 2; if helm template kubeclaw "$C" -n kubeclaw "$@" >/dev/null 2>"$T/f-$name.err"; then bad "helm template must fail: $name"; else grep -q -- "$want" "$T/f-$name.err"; check "helm template fails: $name" $?; fi; }
   fails extraenv-reserved 'KUBECLAW_NAMESPACE is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_NAMESPACE --set coordinator.extraEnv[0].value=x
@@ -239,8 +256,13 @@ else
   fails exports-region 'coordinator.exports.s3.region is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.bucket=b --set coordinator.exports.egress.cidr=10.0.0.1/32
   fails exports-bucket 'coordinator.exports.s3.bucket is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.egress.cidr=10.0.0.1/32
   fails exports-cidr 'coordinator.exports.egress.cidr or coordinator.exports.egress.to is required' --set coordinator.exports.enabled=true --set coordinator.exports.s3.endpoint=http://x:1 --set coordinator.exports.s3.region=r --set coordinator.exports.s3.bucket=b
+  fails extraenv-egress-profiles 'KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator.egressProfiles' --set-file coordinator.egressProfiles="$T/profiles.json" --set coordinator.extraEnv[0].name=KUBECLAW_EGRESS_PROFILES_PATH --set coordinator.extraEnv[0].value=x
+  render egressenv --set coordinator.extraEnv[0].name=KUBECLAW_EGRESS_PROFILES_PATH --set coordinator.extraEnv[0].value=/mnt/p.json; check "helm template (KUBECLAW_EGRESS_PROFILES_PATH in extraEnv without egressProfiles)" $?
   fails extraenv-exports 'KUBECLAW_EXPORT_S3_BUCKET is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_EXPORT_S3_BUCKET --set coordinator.extraEnv[0].value=x
   fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
+  fails adminclients-not-a-list 'coordinator.adminClients must be a list' --set-string coordinator.adminClients=oops
+  fails extravolumes-not-a-list 'coordinator.extraVolumes must be a list' --set coordinator.extraVolumes.name=x
+  fails extravolumemounts-not-a-list 'coordinator.extraVolumeMounts must be a list' --set-string coordinator.extraVolumeMounts=oops
   fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
   fails servicecidr-empty 'network.serviceCIDR must be set' --set broker.publicHttpsEgress=true --set network.serviceCIDR=
   # a second release in one cluster: its own namespace and its own two DNS Service addresses (the chart's network.* values)
@@ -258,10 +280,10 @@ PY
   helm lint "$C" -f "$T/minimal.yaml" >"$T/lint3" 2>&1; check "helm lint -f (the README's minimal values file)" $?
   render minimal -f "$T/minimal.yaml"; check "helm template -f (the README's minimal values file)" $?
 
-  python3 -I - "$R" "$T/catalog.json" <<'PY'
+  python3 -I - "$R" "$T/catalog.json" "$T/profiles.json" <<'PY'
 import copy, json, sys, yaml
 
-R, catalog_file = sys.argv[1], sys.argv[2]
+R, catalog_file, profiles_file = sys.argv[1], sys.argv[2], sys.argv[3]
 fails = 0
 def ok(d): print(f"ok   - {d}")
 def bad(d, extra=""):
@@ -621,6 +643,59 @@ check("extraEgress alone renders the policy with exactly the given rule and no 4
       eg["NetworkPolicy/kubeclaw/broker-egress-extra"]["spec"]["egress"] == [{"to": [{"ipBlock": {"cidr": "203.0.113.10/32"}}], "ports": [{"protocol": "TCP", "port": 8443}]}],
       str(eg.get("NetworkPolicy/kubeclaw/broker-egress-extra")))
 check("the generated broker-egress policy is untouched by those values", ex["NetworkPolicy/kubeclaw/broker-egress"] == d["NetworkPolicy/kubeclaw/broker-egress"])
+
+# coordinator.adminClients
+def admin_rule(o):
+    rules = [r for r in o["NetworkPolicy/kubeclaw/coordinator-gateway-ingress"]["spec"]["ingress"] if r.get("ports") == [{"port": 9002, "protocol": "TCP"}]]
+    return rules[0] if len(rules) == 1 else None
+same_ns = {"podSelector": {"matchLabels": {"kubeclaw.io/admin-client": "true"}}}
+check("default: the 9002 rule admits one peer, the labelled pods of this namespace", admin_rule(d) == {"from": [same_ns], "ports": [{"port": 9002, "protocol": "TCP"}]}, str(admin_rule(d)))
+ap = load("adminpeers")
+check("adminClients: the 9002 rule gains the listed peer, both selectors in ONE peer, after the same-namespace one",
+      (admin_rule(ap) or {}).get("from") == [same_ns, {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ops"}},
+                                                      "podSelector": {"matchLabels": {"kubeclaw.io/admin-client": "true"}}}], str(admin_rule(ap)))
+check("adminClients: only coordinator-gateway-ingress differs from the default",
+      set(ap) == set(d) and {k for k in d if ap[k] != d[k]} == {"NetworkPolicy/kubeclaw/coordinator-gateway-ingress"})
+
+# coordinator.extraVolumes / extraVolumeMounts
+xv = load("extravols")
+xspec = xv["Deployment/kubeclaw/coordinator"]["spec"]["template"]["spec"]
+xc = [c for c in xspec["containers"] if c["name"] == "coordinator"][0]
+check("extraVolumeMounts: the coordinator container's mounts end with the operator's mount",
+      xc["volumeMounts"][-1] == {"name": "cap-ca", "mountPath": "/etc/kubeclaw/capability-ca", "readOnly": True}, str(xc["volumeMounts"]))
+check("extraVolumes: the coordinator pod's volumes end with the operator's volume",
+      xspec["volumes"][-1] == {"name": "cap-ca", "secret": {"secretName": "capability-ca", "defaultMode": 288}}, str(xspec["volumes"]))
+check("extraVolumes: the CA bundle variable is in the coordinator env",
+      {"name": "KUBECLAW_CAPABILITY_CA_BUNDLE", "value": "/etc/kubeclaw/capability-ca/ca.pem"} in xc["env"], str(xc["env"]))
+check("extraVolumes: only the coordinator Deployment differs from the default (the broker is unchanged)",
+      set(xv) == set(d) and {k for k in d if xv[k] != d[k]} == {"Deployment/kubeclaw/coordinator"})
+
+# coordinator.egressProfiles
+ee = load("egressenv")
+eec = [c for c in ee["Deployment/kubeclaw/coordinator"]["spec"]["template"]["spec"]["containers"] if c["name"] == "coordinator"][0]
+check("without egressProfiles, KUBECLAW_EGRESS_PROFILES_PATH may come from extraEnv (once, no chart ConfigMap)",
+      [e for e in eec["env"] if e["name"] == "KUBECLAW_EGRESS_PROFILES_PATH"] == [{"name": "KUBECLAW_EGRESS_PROFILES_PATH", "value": "/mnt/p.json"}]
+      and "ConfigMap/kubeclaw/kubeclaw-egress-profiles" not in ee, str(eec["env"]))
+ep, epv = load("egressprof"), load("egressvols")
+epcm = ep.get("ConfigMap/kubeclaw/kubeclaw-egress-profiles")
+check("egressProfiles: the ConfigMap kubeclaw-egress-profiles holds profiles.json, equal to the input as JSON",
+      epcm is not None and json.loads(epcm["data"]["profiles.json"]) == json.load(open(profiles_file)), str(epcm))
+eps = ep["Deployment/kubeclaw/coordinator"]["spec"]["template"]["spec"]
+epc = [c for c in eps["containers"] if c["name"] == "coordinator"][0]
+check("egressProfiles: the coordinator env names the file",
+      {"name": "KUBECLAW_EGRESS_PROFILES_PATH", "value": "/etc/kubeclaw/egress-profiles/profiles.json"} in epc["env"], str(epc["env"]))
+epm = [m for m in epc["volumeMounts"] if m["name"] == "egress-profiles"]
+check("egressProfiles: the directory is mounted read-only, never with subPath (so file updates reach the pod)",
+      epm == [{"name": "egress-profiles", "mountPath": "/etc/kubeclaw/egress-profiles", "readOnly": True}], str(epm))
+check("egressProfiles: the volume references the ConfigMap",
+      {"name": "egress-profiles", "configMap": {"name": "kubeclaw-egress-profiles"}} in eps["volumes"], str(eps["volumes"]))
+check("egressProfiles: only the ConfigMap is added and only the coordinator Deployment differs from the default",
+      set(ep) - set(d) == {"ConfigMap/kubeclaw/kubeclaw-egress-profiles"} and {k for k in d if ep[k] != d[k]} == {"Deployment/kubeclaw/coordinator"})
+check("the default render has no egress profiles ConfigMap, mount or variable",
+      "ConfigMap/kubeclaw/kubeclaw-egress-profiles" not in d and "egress-profiles" not in json.dumps(d["Deployment/kubeclaw/coordinator"]))
+evc = [c for c in epv["Deployment/kubeclaw/coordinator"]["spec"]["template"]["spec"]["containers"] if c["name"] == "coordinator"][0]
+check("egressProfiles with extraVolumeMounts: both mounts, the egress profiles one first",
+      [m["name"] for m in evc["volumeMounts"]][-2:] == ["egress-profiles", "cap-ca"], str(evc["volumeMounts"]))
 
 # the README's minimal values
 mi = load("minimal")

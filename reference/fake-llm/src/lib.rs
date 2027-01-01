@@ -205,14 +205,38 @@ pub struct MessagesRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub stream: bool,
+    /// A string or an array of text blocks (see [`system_text`]).
     #[serde(default)]
-    pub system: Option<String>,
+    pub system: Option<Value>,
     #[serde(default)]
     pub max_tokens: Option<u64>,
     /// The extended-thinking request parameter, verbatim; only its presence matters here.
     #[serde(default)]
     pub thinking: Option<Value>,
     pub messages: Vec<WireMessage>,
+}
+
+/// A Messages request's `system` as one string: a string as is, an array of text blocks joined with `"\n"` (as the Chat
+/// Completions shape joins several system messages); a block must be `{"type": "text", "text": <string>}`, its other members
+/// (`cache_control`, ...) are ignored. An empty array, `null` or an absent member is no system. Any other shape, a block of another
+/// type included, is refused, as the real API does.
+pub fn system_text(system: Option<&Value>) -> Result<Option<String>, String> {
+    match system {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Array(blocks)) => {
+            let texts = blocks
+                .iter()
+                .map(|b| match b.get("type").and_then(Value::as_str) {
+                    Some("text") => b.get("text").and_then(Value::as_str),
+                    _ => None,
+                })
+                .collect::<Option<Vec<&str>>>()
+                .ok_or("system: every block must be a text block with a string `text`")?;
+            Ok((!texts.is_empty()).then(|| texts.join("\n")))
+        }
+        Some(_) => Err("system: expected a string or an array of text blocks".to_string()),
+    }
 }
 
 const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
@@ -1479,6 +1503,13 @@ async fn messages(
     headers: HeaderMap,
     Json(req): Json<MessagesRequest>,
 ) -> Response {
+    let system = match system_text(req.system.as_ref()) {
+        Ok(s) => s,
+        Err(msg) => {
+            let body = json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } });
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+    };
     // TEST-ONLY call recorder (see `AppState::calls`).
     state.calls.lock().unwrap().push(json!({
         "path": "/v1/messages",
@@ -1487,8 +1518,9 @@ async fn messages(
         "headers": headers_json(&headers),
         "max_tokens": req.max_tokens,
         "model": req.model,
-        // the request's `system` verbatim (null when absent); `messages` are deliberately NOT recorded (the list is unbounded)
-        "system": req.system,
+        // the request's `system` as text (text blocks joined; null when absent); `messages` are deliberately NOT recorded
+        // (the list is unbounded)
+        "system": system,
     }));
     *state.last_headers.lock().unwrap() = headers
         .iter()
@@ -1531,7 +1563,7 @@ async fn messages(
         let body = json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } });
         return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
-    let reply = match decide_reply_with_thinking(req.system.as_deref(), &req.messages, thinking_requested) {
+    let reply = match decide_reply_with_thinking(system.as_deref(), &req.messages, thinking_requested) {
         Ok(r) => r,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
@@ -3148,6 +3180,33 @@ mod tests {
             decide_reply(Some("kubeclaw-subagent-v1: x"), &m).unwrap(),
             ScriptedReply::Text("subagent report: CALL_TOOL:http_get:{\"url\":\"http://x\"}".to_string())
         );
+    }
+
+    #[test]
+    fn system_text_accepts_a_string_or_text_blocks() {
+        assert_eq!(system_text(Some(&json!("be brief"))).unwrap(), Some("be brief".to_string()));
+        let blocks = json!([
+            {"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "b"}
+        ]);
+        assert_eq!(system_text(Some(&blocks)).unwrap(), Some("a\nb".to_string()));
+        assert_eq!(system_text(Some(&json!([]))).unwrap(), None);
+        assert_eq!(system_text(Some(&Value::Null)).unwrap(), None);
+        assert_eq!(system_text(None).unwrap(), None);
+    }
+
+    #[test]
+    fn system_text_refuses_other_shapes() {
+        for bad in [
+            json!(5),
+            json!({"text": "x"}),
+            json!([{"type": "text"}]),
+            json!(["a"]),
+            json!([{"text": "untyped"}]),
+            json!([{"type": "image", "text": "x"}]),
+        ] {
+            assert!(system_text(Some(&bad)).is_err(), "{bad} must be refused");
+        }
     }
 
     #[test]

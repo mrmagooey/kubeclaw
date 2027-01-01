@@ -378,3 +378,62 @@ async fn a_malformed_call_tools_directive_is_rejected_with_400() {
         assert_eq!(app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST, "{directive}");
     }
 }
+
+fn post_messages(body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn system_as_text_blocks_is_accepted_and_echoed() {
+    let app = app();
+    let body = serde_json::json!({
+        "stream": false,
+        "system": [
+            {"type": "text", "text": "be", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "brief"}
+        ],
+        "messages": [{"role": "user", "content": "SHOW_SYSTEM"}]
+    });
+    let resp = app.clone().oneshot(post_messages(body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["content"][0]["text"], "system: be\nbrief");
+
+    let resp = app
+        .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let calls = v["calls"].as_array().unwrap();
+    assert_eq!(calls.last().unwrap()["system"], "be\nbrief");
+}
+
+#[tokio::test]
+async fn a_malformed_system_is_a_400() {
+    let body = serde_json::json!({
+        "stream": false,
+        "system": 5,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = app().oneshot(post_messages(body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("invalid_request_error")), "{v}");
+
+    // A block of another type is refused the same way.
+    let body = serde_json::json!({
+        "stream": false,
+        "system": [{"type": "image", "text": "x"}],
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = app().oneshot(post_messages(body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}

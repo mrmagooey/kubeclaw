@@ -295,6 +295,9 @@ spec:
 {{- if has .name (list "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_POD_IP") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart: use coordinator.ha" .name) }}
 {{- end }}
+{{- if and $.Values.coordinator.egressProfiles (eq .name "KUBECLAW_EGRESS_PROFILES_PATH") }}
+{{- fail "coordinator.extraEnv: KUBECLAW_EGRESS_PROFILES_PATH is already set by the chart: use coordinator.egressProfiles" }}
+{{- end }}
 {{- if has .name (list "KUBECLAW_ADMIN_BIND" "KUBECLAW_ADMIN_OIDC_AUDIENCE" "KUBECLAW_BLOB_BIND" "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" "KUBECLAW_BROKER_INTERNAL_URL" "KUBECLAW_BROKER_MATRIX_VERIFY_URL" "KUBECLAW_BROKER_OIDC_JWKS_URL" "KUBECLAW_BROKER_PROXY_URL" "KUBECLAW_BROKER_VERIFY_BASE_URL" "KUBECLAW_CATALOG_PATH" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_DATABASE_URL" "KUBECLAW_EXPORTS" "KUBECLAW_EXPORT_FILE_MAX_BYTES" "KUBECLAW_EXPORT_PRINCIPAL_MAX_BYTES" "KUBECLAW_EXPORT_RETAIN_SECONDS" "KUBECLAW_EXPORT_S3_ACCESS_KEY_ID" "KUBECLAW_EXPORT_S3_BUCKET" "KUBECLAW_EXPORT_S3_ENDPOINT" "KUBECLAW_EXPORT_S3_PREFIX" "KUBECLAW_EXPORT_S3_REGION" "KUBECLAW_EXPORT_S3_SECRET_ACCESS_KEY" "KUBECLAW_EXPORT_TASK_MAX_BYTES" "KUBECLAW_EXPORT_TOTAL_MAX_BYTES" "KUBECLAW_GATEWAY_BIND" "KUBECLAW_GRPC_BIND" "KUBECLAW_KEYRING_PATH" "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE" "KUBECLAW_OIDC_AUDIENCE" "KUBECLAW_OIDC_ISSUER" "KUBECLAW_POD_IP" "KUBECLAW_RESTRICTED_DNS_IP" "KUBECLAW_SECRET_BACKEND" "KUBECLAW_SERVICE_POLICY_PATH" "KUBECLAW_WORKSPACE_INIT_IMAGE") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}
 {{- end }}
@@ -334,6 +337,10 @@ spec:
           value: file
         - name: KUBECLAW_SERVICE_POLICY_PATH
           value: /etc/kubeclaw/service-policy/policy.json
+{{- if .Values.coordinator.egressProfiles }}
+        - name: KUBECLAW_EGRESS_PROFILES_PATH
+          value: /etc/kubeclaw/egress-profiles/profiles.json
+{{- end }}
         - name: KUBECLAW_DATABASE_URL
           valueFrom:
             secretKeyRef:
@@ -445,6 +452,17 @@ spec:
         - mountPath: /etc/kubeclaw/service-policy
           name: service-policy
           readOnly: true
+{{- if .Values.coordinator.egressProfiles }}
+        - mountPath: /etc/kubeclaw/egress-profiles
+          name: egress-profiles
+          readOnly: true
+{{- end }}
+{{- with .Values.coordinator.extraVolumeMounts }}
+{{- if not (kindIs "slice" .) }}
+{{- fail "coordinator.extraVolumeMounts must be a list of volumeMount objects" }}
+{{- end }}
+{{- toYaml . | nindent 8 }}
+{{- end }}
       dnsConfig:
         nameservers:
         - {{ .Values.network.restrictedDnsIP }}
@@ -481,6 +499,17 @@ spec:
           name: kubeclaw-service-policy
           optional: true
         name: service-policy
+{{- if .Values.coordinator.egressProfiles }}
+      - configMap:
+          name: kubeclaw-egress-profiles
+        name: egress-profiles
+{{- end }}
+{{- with .Values.coordinator.extraVolumes }}
+{{- if not (kindIs "slice" .) }}
+{{- fail "coordinator.extraVolumes must be a list of volume objects" }}
+{{- end }}
+{{- toYaml . | nindent 6 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment

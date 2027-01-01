@@ -285,6 +285,10 @@ async fn opt_in_on_parks_and_the_owner_approves() {
         "{view}"
     );
     assert_eq!(view["pending_approval_id"], id);
+    assert!(
+        view["last_approval"].is_null(),
+        "nothing decided yet: {view}"
+    );
     assert!(!view.to_string().contains("\"to\""), "no arguments: {view}");
 
     // The stream: the snapshot carries the pending request; a second run's park arrives as a created event.
@@ -363,6 +367,15 @@ async fn opt_in_on_parks_and_the_owner_approves() {
     let (status, _, view) = get_run(w, &aw.h, &run_path(run)).await;
     assert_eq!(status, 200);
     assert!(view["pending_approval_id"].is_null(), "{view}");
+    assert_eq!(
+        (
+            view["last_approval"]["id"].as_str(),
+            view["last_approval"]["outcome"].as_str()
+        ),
+        (Some(id.as_str()), Some("approved")),
+        "{view}"
+    );
+    assert!(view["last_approval"]["decided_at"].is_string(), "{view}");
     assert_eq!(
         run_status(&w.pool, second).await,
         "waiting",
@@ -978,7 +991,12 @@ async fn two_siblings_park_concurrently_under_per_task_one() {
     let (_, _, view) = get_run(w, &aw.h, &run_path(refused)).await;
     assert_ne!(view["status"], "waiting", "{view}");
     assert!(view["pending_approval_id"].is_null(), "{view}");
+    assert_eq!(
+        view["last_approval"]["outcome"], "refused",
+        "the refused park: {view}"
+    );
     let (_, _, view) = get_run(w, &aw.h, &run_path(waiting)).await;
+    assert!(view["last_approval"].is_null(), "still pending: {view}");
     assert_eq!(view["status"], "waiting", "{view}");
     assert_eq!(aw.pending().await.len(), 1);
     let (_, all) = aw.mine("/v1/approvals?limit=100").await;
@@ -1532,6 +1550,11 @@ async fn gateway_view_shows_waiting_and_the_id_and_wait_semantics_end_to_end() {
         "{started}"
     );
     assert_eq!(started["approvals"], true, "{started}");
+    assert_eq!(
+        started.get("last_approval"),
+        Some(&Value::Null),
+        "{started}"
+    );
     let run: Uuid = started["id"].as_str().unwrap().parse().unwrap();
     begin(w).await;
     w.gate.wait_entered(1).await;
@@ -1580,6 +1603,11 @@ async fn gateway_view_shows_waiting_and_the_id_and_wait_semantics_end_to_end() {
         ),
         (Some("waiting"), Some(id.to_string().as_str()))
     );
+    assert_eq!(
+        item.get("last_approval"),
+        Some(&Value::Null),
+        "the list carries it too: {item}"
+    );
 
     // A wait that starts on a waiting run does not return at once: it blocks until the run is terminal.
     let mut open = spawn_get(h, h.token(w), format!("{}?wait=25", run_path(run)));
@@ -1602,6 +1630,14 @@ async fn gateway_view_shows_waiting_and_the_id_and_wait_semantics_end_to_end() {
         "{v}"
     );
     assert!(v["pending_approval_id"].is_null(), "{v}");
+    assert_eq!(
+        (
+            v["last_approval"]["id"].as_str(),
+            v["last_approval"]["outcome"].as_str()
+        ),
+        (Some(id.to_string().as_str()), Some("approved")),
+        "{v}"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ the API channel

@@ -102,6 +102,16 @@ macro_rules! user_bail {
 }
 pub(crate) use {user_bail, user_err};
 
+/// Why a call to a `kubeclaw/` built-in the turn did not offer is refused (`<tool> is not offered on this turn: <reason>`); the
+/// sandbox tool's reasons are in `turn::sandbox`. Never names a profile or a grant.
+pub const AGENT_NO_BACKGROUND_IN_RUN: &str = "a run cannot start a background run";
+pub const AGENT_NO_NESTING: &str = "this run may not start subagents";
+/// Covers every other cause alike (the tool not granted, no profile you may use, no profile allowing that mode or model).
+pub const AGENT_NONE_AVAILABLE: &str = "no agent is available to you here";
+pub const BUILTIN_NOT_IN_KIND: &str = "it is not available in this kind of turn";
+pub const BUILTIN_NOT_IN_RUNS: &str = "built-in tools are not offered in agent runs";
+pub const BUILTIN_NOT_PERMITTED: &str = "you may not use it here";
+
 /// A coordinator built-in tool (architecture §7 step 6 amendment):
 /// `kubeclaw/schedule_turn` is never a `tool_manifest` row -- that schema
 /// rejects `/` in names -- but the model must still be able to see and call

@@ -38,6 +38,31 @@ coordinator:
   extraEnv: []
   #  - name: KUBECLAW_AGENT_RUN_API
   #    value: "true"
+  # More peers admitted to the admin listener (TCP 9002) besides pods labelled kubeclaw.io/admin-client=true in this namespace: a list
+  # of NetworkPolicy peers (podSelector / namespaceSelector / ipBlock), appended to the 9002 rule of coordinator-gateway-ingress. One
+  # peer with both selectors is an AND (pods with that label in those namespaces); two peers are an OR. Whoever can create or label
+  # pods in a namespace you list can reach 9002, so list narrow peers.
+  adminClients: []
+  #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ops}}
+  #    podSelector: {matchLabels: {kubeclaw.io/admin-client: "true"}}
+  # Volumes and container mounts added to the coordinator pod, verbatim (Kubernetes volume and volumeMount objects), e.g. a Secret
+  # holding a CA bundle for KUBECLAW_CAPABILITY_CA_BUNDLE (set that variable in extraEnv). Names must not collide with the chart's
+  # volumes: tmp, catalog, signing-key, service-policy, egress-profiles. The files must be readable by uid/gid 65532 (set defaultMode
+  # 0440, 288 in decimal, on a Secret).
+  extraVolumes: []
+  #  - name: cap-ca
+  #    secret: {secretName: capability-ca, defaultMode: 288}
+  extraVolumeMounts: []
+  #  - name: cap-ca
+  #    mountPath: /etc/kubeclaw/capability-ca
+  #    readOnly: true
+  # The egress profiles file (KUBECLAW_EGRESS_PROFILES_PATH; its format is docs/INSTALL.md "Operating egress profiles") as a string:
+  # --set-file coordinator.egressProfiles=profiles.json. Non-empty renders the ConfigMap kubeclaw-egress-profiles, mounts it as a
+  # directory at /etc/kubeclaw/egress-profiles (never subPath: a changed file reaches the pod only through a directory mount) and sets
+  # the variable. The chart does not validate the JSON (the coordinator refuses a bad file at startup). The file is read at start:
+  # after a change run `kubectl rollout restart deployment/coordinator`. Each profile's NetworkPolicy is yours to write and apply. With
+  # this set, KUBECLAW_EGRESS_PROFILES_PATH in extraEnv fails the render; do not name an extra volume egress-profiles.
+  egressProfiles: ""
   # Active/active coordinators (KUBECLAW_COORDINATOR_MODE=active). Off renders the single-replica, Recreate Deployment unchanged.
   # On renders `replicas` coordinators with a RollingUpdate strategy (maxSurge 1, maxUnavailable 0), the drain window, the pod IP
   # (KUBECLAW_POD_IP), topology spread across nodes (ScheduleAnyway), a PodDisruptionBudget (maxUnavailable 1) and the peer rules in

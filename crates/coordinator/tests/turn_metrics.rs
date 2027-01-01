@@ -1,5 +1,5 @@
 //! Runtime visibility V6: a real `run_turn` over Postgres with `FakeLlm` moves `kubeclaw_turns_total`, `kubeclaw_turn_seconds` and
-//! `kubeclaw_llm_requests_total`. The families are process-global, so everything is asserted on deltas, and the whole scenario is
+//! `kubeclaw_llm_requests_total`, and a tool call moves `kubeclaw_tool_call_seconds`. The families are process-global, so everything is asserted on deltas, and the whole scenario is
 //! ONE test: this file's process runs nothing else that finishes a turn.
 
 mod common;
@@ -7,9 +7,14 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{done, grant_both, insert_channel, insert_user, rich_deps, turn_ctx, RecordingSink};
+use common::{
+    done, grant_both, insert_channel, insert_tool, insert_user, rich_deps, tool_call, turn_ctx,
+    RecordingSink,
+};
+use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::FakeLlm;
-use kubeclaw_coordinator::{run_turn, FakeCapability};
+use kubeclaw_coordinator::{run_turn, FakeCapability, FakeJobRunner};
+use serde_json::json;
 
 const CHAN: &str = "chan-1";
 
@@ -81,4 +86,38 @@ async fn a_turn_counts_once_and_its_llm_request_is_counted() {
         "a fake error is classified as transport"
     );
     assert_eq!(sample("kubeclaw_turn_seconds_count") - n0, 2.0);
+
+    // A turn that calls a registry tool: one `kubeclaw_tool_call_seconds` observation for it (source registry, no capability).
+    insert_tool(&pool, "reg").await;
+    grant_both(&pool, &alice, CHAN, "tool:reg").await;
+    let tool_ok =
+        "kubeclaw_tool_call_seconds_count{source=\"registry\",capability=\"\",outcome=\"ok\"}";
+    let t0 = sample(tool_ok);
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        tool_call("t1", "reg", json!({})),
+        done(),
+    ]));
+    let mut d = rich_deps(
+        pool.clone(),
+        llm,
+        Arc::new(FakeCapability::new(vec![], Default::default())),
+        Arc::new(RecordingSink::default()),
+    );
+    let ok =
+        JobResult::Ok(json!({"content": [{"type": "text", "text": "job-ok"}], "isError": false}));
+    d.jobs = Arc::new(FakeJobRunner::new(
+        [("reg".to_string(), ok)].into_iter().collect(),
+    ));
+    let ctx = turn_ctx(&pool, alice, CHAN, "c3").await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_turn(&d, ctx, Some("call".into()), Vec::new()),
+    )
+    .await
+    .expect("the turn hung")
+    .expect("turn ends");
+    assert!(
+        sample(tool_ok) - t0 >= 1.0,
+        "the tool call was not observed"
+    );
 }

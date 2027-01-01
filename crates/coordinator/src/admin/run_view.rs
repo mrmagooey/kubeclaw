@@ -108,6 +108,19 @@ pub(crate) fn agent_counters(m: &mut Map<String, Value>, r: &RunRow) {
     }
 }
 
+/// `last_approval` of a run view: `{id, outcome, decided_at}` of the run's most recent approval request that is no longer pending, or
+/// `null` (the one rendering for every view that carries it).
+pub(crate) fn last_approval_json(
+    a: Option<&kubeclaw_store::approval_request::LastApproval>,
+) -> Value {
+    match a {
+        Some(a) => {
+            json!({"id": a.id, "outcome": a.outcome, "decided_at": timefmt::rfc3339(a.decided_at)})
+        }
+        None => Value::Null,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

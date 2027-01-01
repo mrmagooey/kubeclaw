@@ -75,13 +75,14 @@ fn is_terminal(run: &ApiRun) -> bool {
 }
 
 /// An item of the list (pub: the docs test derives the documented keys from it): the call without `arguments`, `result`, `is_error`,
-/// `truncated` and `pending_approval_id`.
+/// `truncated`, `pending_approval_id`, `last_approval` and `job_name`.
 pub fn list_item(run: &ApiRun, user: &Value) -> Value {
     let mut v = super::run_view::base(run, user);
     v.insert("tool".into(), tool_and_arguments(run).0);
     Value::Object(v)
 }
 
+#[allow(clippy::too_many_arguments)] // one value per key of the view
 fn view(
     run: &ApiRun,
     user: &Value,
@@ -89,10 +90,14 @@ fn view(
     is_error: Value,
     truncated: bool,
     pending: Value,
+    last_approval: Value,
+    job_name: Value,
 ) -> Value {
     let mut v = list_item(run, user);
     v["arguments"] = tool_and_arguments(run).1;
     v["pending_approval_id"] = pending;
+    v["last_approval"] = last_approval;
+    v["job_name"] = job_name;
     v["is_error"] = is_error;
     v["result"] = result;
     v["truncated"] = json!(truncated);
@@ -101,15 +106,35 @@ fn view(
 
 /// The view of a call this very request started (pub: the docs test derives the documented keys from it): `pending`, no result.
 pub fn fresh_view(run: &ApiRun, user: &Value) -> Value {
-    view(run, user, Value::Null, Value::Null, false, Value::Null)
+    view(
+        run,
+        user,
+        Value::Null,
+        Value::Null,
+        false,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    )
 }
 
 /// The full view. A call that completed carries the tool's own result and error flag; a call that ended any other way (timed out,
 /// cancelled, failed) carries the run's report as `result` with `is_error` true; a call that has not ended carries neither.
 pub(crate) fn full_view(run: &ApiRun, read: &RunResult, user: &Value) -> Value {
     let pending = json!(read.pending);
+    let last = super::run_view::last_approval_json(read.last_approval.as_ref());
+    let job = json!(read.job_name);
     if !is_terminal(run) {
-        return view(run, user, Value::Null, Value::Null, false, pending);
+        return view(
+            run,
+            user,
+            Value::Null,
+            Value::Null,
+            false,
+            pending,
+            last,
+            job,
+        );
     }
     let completed = run.row.status() == Some(RunStatus::Completed);
     match read
@@ -125,8 +150,19 @@ pub(crate) fn full_view(run: &ApiRun, read: &RunResult, user: &Value) -> Value {
             json!(r.is_error),
             r.truncated,
             pending,
+            last,
+            job,
         ),
-        None => view(run, user, json!(read.text), json!(true), false, pending),
+        None => view(
+            run,
+            user,
+            json!(read.text),
+            json!(true),
+            false,
+            pending,
+            last,
+            job,
+        ),
     }
 }
 
@@ -384,6 +420,8 @@ mod tests {
             text: text.map(str::to_string),
             source: text.map(|_| "task"),
             pending: None,
+            last_approval: None,
+            job_name: None,
         }
     }
 
@@ -487,6 +525,8 @@ mod tests {
                 text: None,
                 source: None,
                 pending: Some(id),
+                last_approval: None,
+                job_name: None,
             },
             &Value::Null,
         );

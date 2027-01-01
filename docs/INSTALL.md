@@ -230,7 +230,8 @@ can be set on a chart install. A name the chart already sets on the coordinator 
 **The API server's port.** The chart lets the coordinator and the two resolvers reach the API server through two rules: a NetworkPolicy rule for TCP 443 to `network.kubeAPIServerIP` (the `kubernetes` Service address) and a CiliumNetworkPolicy rule to the entity `kube-apiserver`, which names no port. A policy is applied after the Service address is translated to the API server's own address and port (8443 on minikube, 6443 on kubeadm clusters, 443 on most managed clusters), so the entity rule is the one that admits the connection, and the port is not a chart value. A capability chart of your own that calls the Kubernetes API needs the same: egress to the API server's real address and port (`kubectl get endpointslice -l kubernetes.io/service-name=kubernetes`) or, on Cilium, `toEntities: [kube-apiserver]`. A rule for 443 to the Service address alone is not enough. The chart renders no capability workload, so it has no `dnsConfig` or `hostAliases` values for one: those are fields of the capability chart's own pod spec (author guide 5h, "The network").
 
 **Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
-(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
+(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), admin clients in other namespaces (`coordinator.adminClients`), extra coordinator volumes and mounts
+(`coordinator.extraVolumes`, `coordinator.extraVolumeMounts`), egress profiles (`coordinator.egressProfiles`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
 are not values: use your own kustomize overlay on `deploy/overlays/production` or a Helm post-renderer. **Uninstall:** `helm uninstall kubeclaw -n kubeclaw`
 leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not delete the namespace; remove them yourself when you mean to
 ([Uninstall](#uninstall)).
@@ -635,7 +636,7 @@ patches:
 
 What else follows from it:
 
-- **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others. An agent profile's `model` must be this model or one on that list.
+- **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others (`/v1/messages` only; the chat route has its own list). An agent profile's `model` must be this model or one on that list.
 - **Context windows.** `KUBECLAW_CONTEXT_WINDOW_TOKENS` (default 200000) is the window assumed for turns. `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens,...`, empty by default) gives a profile's subagent runs a per-model window; an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`, or malformed, stops startup (`crates/coordinator/src/config.rs`). Both are in the variable reference.
 - **Changing it** takes a coordinator restart. Do not change it while a tool loop is in progress ("Operating thinking" explains the provider-side rejection).
 
@@ -2447,6 +2448,11 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
    subject to NetworkPolicy, and keeps working for operators. Anyone who can create a pod in the namespace can label it,
    so keep pod-create permission in this namespace narrow.
 
+   **Admin clients in another namespace.** The shipped rule admits only pods of the coordinator's namespace. With the chart,
+   list more peers in `coordinator.adminClients` (for example a `namespaceSelector` and the `kubeclaw.io/admin-client`
+   `podSelector` in ONE peer); on the kustomize path, patch `coordinator-gateway-ingress` in your overlay. Whoever can create
+   or label pods in a namespace you list can then reach 9002, so list narrow peers.
+
    **Independent adapters (9000/9001).** An adapter that does not carry `kubeclaw.io/workload: "true"` (see "Deploying an
    out-of-tree adapter") must carry `kubeclaw.io/coordinator-client: "true"` on its pod template, or the coordinator refuses its
    connections; this is a change from earlier builds, which admitted any pod. An adapter running in **another namespace** is not
@@ -2468,7 +2474,9 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
    root-owned volume fails to initialise: chown the volume to 70:70 first.
 2. **Service-mesh mTLS** (Istio, Linkerd, Cilium mutual auth): encrypts every pod-to-pod hop with no KubeClaw change.
 3. **Listener TLS (built in, optional).** Set both of these on the coordinator Deployment (mount the files from a Secret
-   yourself, readable by uid 65532):
+   yourself, readable by uid 65532; Helm: `coordinator.extraVolumes`, `coordinator.extraVolumeMounts` and
+   `coordinator.extraEnv`, but the probes' `scheme: HTTPS` below is not a chart value, so a chart install also needs a
+   post-renderer for it):
 
    | Variable | Meaning |
    |---|---|
@@ -3429,6 +3437,11 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_CHAT_MAX_RESPONSE_BYTES` | 8388608 (allowed 1024 to 16777216) |
    | `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | 4096 |
 
+   **Two allow-lists.** `KUBECLAW_GATEWAY_ALLOWED_MODELS` gates only `/v1/messages` (default: the coordinator's model);
+   `KUBECLAW_GATEWAY_CHAT_MODELS` gates only `/v1/chat/completions` (no default; required with the chat upstream);
+   `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` gates `/v1/embeddings`. A model on one list is not allowed on the other route. At start
+   the coordinator logs each effective list (`gateway /v1/messages allows models [...]`).
+
    `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` must be a positive integer; an invalid value
    (0, negative, empty, non-numeric) aborts coordinator start. It bounds identity
    token size to stay within the request header budget (~8 KiB).
@@ -4159,6 +4172,7 @@ Spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; tool author guide section 14; r
 
 - **Registering and removing sandboxes.** All four verbs need `admin:sandboxes` (`read` for `get` and `list`): `kubeclaw-admin sandbox put --file <sandbox.json>` upserts a sandbox (the file's own `name` is the one that is `PUT`; warnings are printed to stderr), `kubeclaw-admin sandbox get <name>` prints one, `kubeclaw-admin sandbox list` prints every sandbox as a JSON array, and `kubeclaw-admin sandbox delete <name>` removes one. The manifest fields are in the tool author guide, section 14.
 - **Turn it on.** Set `KUBECLAW_SANDBOX_EXEC=true` on the coordinator and grant `invoke sandbox:<name>` to the users and channel instances that may use each sandbox (a separate permission: `tool:*` never covers it). The executor is delivered as for command-template tools (the `kubeclaw-exec-install` init container), so the same coordinator-image requirements apply.
+- **Which turns are offered it.** Only a turn with a user present to approve: an inbound turn a person sent (not a scheduled turn, a task result, an API or capability-started turn), and agent runs started from such a turn or with approvals whose profile lists `kubeclaw/sandbox_exec` exactly (a `*` item never selects it); only the sandboxes the principal holds `invoke sandbox:<name>` on under the channel instance's ceiling; task-scoped sandboxes only in a background run; `network: none` ones only while `kubeclaw-sandbox-deny` exists. When the model calls `kubeclaw/sandbox_exec` on a turn that was not offered it, the tool result says why (switched off, no user present, not offered in this run, or no sandbox available to it) and never names a sandbox.
 - **The deny policy.** `deploy/base/networkpolicy.yaml` ships `kubeclaw-sandbox-deny`, which selects `kubeclaw.io/sandbox: "none"` pods and has no rules (no egress, no ingress). The coordinator checks that it exists before every `network: none` dispatch and refuses the call when it does not (cached 30 s when present and 5 s when missing, so a deletion takes up to 30 s to show and a restore up to 5 s). The Role `coordinator-jobs` (`deploy/base/coordinator-rbac.yaml`) therefore holds `get` on `networkpolicies` with `resourceNames: [kubeclaw-sandbox-deny]` and nothing else about NetworkPolicies; an install with its own Role (including the single-namespace one, which inherits the base Role) must add that rule, or every `none` sandbox is refused as if the policy were missing. The least-privilege deployer already manages NetworkPolicies and needs no change.
 - **Check that your CNI enforces it.** "No network" holds only while the policy exists AND the CNI enforces NetworkPolicy; a CNI that does not (flannel without a policy engine, for example) leaves the pod with open egress. Test once on your cluster: register a `network: none` sandbox whose allowlist has `wget` or `nc`, approve a call that fetches `http://broker.<namespace>.svc.cluster.local:8443/`, and expect a connection or name-resolution failure; the same call from a `network: broker` sandbox must get an HTTP answer (the e2e suite `e2e/tests/sandbox_exec.rs` does exactly this on Cilium).
 - **RuntimeClass.** `runtime_class` becomes `runtimeClassName` on the pod. The class must exist in the cluster (gVisor, Kata) and its nodes must be schedulable for the pod; the coordinator does not check. Without one the pod uses the node's default runtime, and an allowlisted interpreter or `commands.mode: any` is accepted only under `approval: always` (tool author guide section 14).
@@ -4359,6 +4373,8 @@ A tool or sandbox that needs a profile pod is refused in a run whose task has a 
 A bound pod keeps `kubeclaw.io/workload=true` (so it keeps the static policy) and gains the label `kubeclaw.io/egress-profile` (value: the profile name). NetworkPolicies are additive, so your policy adds to the static one.
 
 The coordinator fails closed at startup (and says why) when the path is set but empty, the file is unreadable or not valid JSON, it fails schema validation, a profile name is listed twice, or a tool name is bound more than once anywhere in the file (two profiles, two images, or the same pair twice). The file is read once at startup. For each binding whose image has no `@sha256:` it logs a WARN (`not digest-pinned`): a mutable tag can be repointed, and the binding then follows the new image. It also logs one INFO line per profile, and `egress_profile=<p> tool=<t> image=<i> job=<j>` for every profiled Job it spawns.
+
+**With the Helm chart.** Set `coordinator.egressProfiles` to the file's JSON (`--set-file coordinator.egressProfiles=profiles.json`): the chart renders the ConfigMap `kubeclaw-egress-profiles`, mounts it as a directory at `/etc/kubeclaw/egress-profiles` (never `subPath`: only a directory mount sees the kubelet's updates of the file) and sets `KUBECLAW_EGRESS_PROFILES_PATH`. The file is read at start: after changing the value, `kubectl rollout restart deployment/coordinator`. The NetworkPolicy of each profile is yours to apply (below); the chart renders none.
 
 ### The NetworkPolicy you write
 
@@ -5602,6 +5618,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_tool_output_rule_refresh_failures_total` | counter | failed refreshes of the stored output rules; the replica keeps its last good rules |
 | `kubeclaw_turns_total{kind,outcome}` | counter | turn executions; `kind` `inbound`, `scheduled`, `task_result` or `agent_run`; `outcome` `completed`, `refused`, `failed`, `cancelled`, `timed_out`, `aborted` or `fenced` (stopped because another process holds the turn or its renewals were not confirmed; nothing sent) |
 | `kubeclaw_turn_seconds` | histogram | execution time of a turn; queue wait is not included |
+| `kubeclaw_tool_call_seconds{source,capability,outcome}` | histogram | duration of a tool call made in a turn or an agent run, from its admission to its result (guard and approval waits included); `source` `capability`, `registry`, `builtin`, `sandbox` or `unknown`; `capability` the capability name for a capability tool, else empty; `outcome` `ok`, `error`, `refused`, `denied` or `withheld`. A nested call through the gateway is in `kubeclaw_gateway_tool_call_seconds` |
 | `kubeclaw_llm_requests_total{outcome,provider}` | counter | LLM requests; `provider` is the configured provider name (a hop to a fallback counts as its own request; the label is new, so series are re-keyed: update recording rules and alerts that match them exactly); `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout`, `transport` or `cancelled` (a request abandoned by turn cancellation or the turn deadline before it ended); each retried provider attempt counts as its own request |
 | `kubeclaw_llm_request_seconds{provider}` | histogram | duration of an LLM request, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff |
 | `kubeclaw_audio_requests_total{op,outcome}` | counter | speech requests, `op` `stt` or `tts`; `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout`, `transport` or `cancelled`; each retried attempt counts as its own request; absent until the first request (see "Voice and audio") |
@@ -6344,7 +6361,8 @@ and cluster DNS; `restricted-dns` already resolves every namespace's `*.svc.clus
 
 `http` endpoints are accepted; the identity and delegation tokens then cross the cluster in the clear (risk 212). For
 `https` endpoints, set `KUBECLAW_CAPABILITY_CA_BUNDLE` on the coordinator Deployment to the path of a PEM file of extra
-CA roots, and mount that file yourself (a Secret or ConfigMap volume). Unset, the client is exactly the one used before.
+CA roots, and mount that file yourself (a Secret or ConfigMap volume; Helm: `coordinator.extraVolumes`,
+`coordinator.extraVolumeMounts` and `coordinator.extraEnv`, see `charts/kubeclaw/README.md`). Unset, the client is exactly the one used before.
 A missing, unreadable or empty file, or one without a valid certificate, stops the coordinator at startup with an error
 naming the variable and the path. One bundle serves every capability, so any listed CA can vouch for any capability host.
 Hostname verification is always on, and the coordinator never follows a redirect from a capability.
