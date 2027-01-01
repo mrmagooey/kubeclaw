@@ -142,10 +142,6 @@ async fn flag_principal_turns(pool: &sqlx::PgPool, target: PrincipalId, actor: P
     }
 }
 
-/// Erases the data held for `target` (a disabled human user): cancels the user's turns and running tasks, erases each owned
-/// conversation behind its turn slot, removes per-user services and secret values through the secret lifecycle, runs the transactional
-/// rest (`erase_principal_rows`, audited with the actor's `via`), then the post-commit announcements and warm-pod and PVC deletes.
-/// The one audit row per call: the store writes it when it erased something, otherwise this function does.
 /// `egress::erase_runs_of_subject` in its own transaction: the egress rows of the direct tool calls bound to `subject`'s tasks.
 async fn erase_bound_egress(pool: &sqlx::PgPool, subject: uuid::Uuid) -> Result<u64, EraseError> {
     let mut tx = pool.begin().await.map_err(internal)?;
@@ -156,6 +152,10 @@ async fn erase_bound_egress(pool: &sqlx::PgPool, subject: uuid::Uuid) -> Result<
     Ok(removed)
 }
 
+/// Erases the data held for `target` (a disabled human user): cancels the user's turns and running tasks, erases each owned
+/// conversation behind its turn slot, removes per-user services and secret values through the secret lifecycle, runs the transactional
+/// rest (`erase_principal_rows`, audited with the actor's `via`), then the post-commit announcements and warm-pod and PVC deletes.
+/// The one audit row per call: the store writes it when it erased something, otherwise this function does.
 pub async fn erase_principal(
     deps: &EraseDeps,
     target: PrincipalId,

@@ -662,6 +662,10 @@ pub async fn erase_principal(conn: &mut PgConnection, user: Uuid) -> Result<u64,
 /// Deletes the `egress_event` and `egress_workload` rows of every direct tool call bound to one of `subject`'s tasks
 /// (`agent_run.subject_principal`, docs/specs/2027-01-01-v2-task-bound-tool-calls.md), which [`erase_principal`] does not reach: they
 /// carry the key user as their principal. Under the same ingest write lock, so an ingest cannot attribute a row in between.
+///
+/// Inside a principal erase this runs BEFORE the run rows are deleted (it finds the rows through them), so the erase transaction takes
+/// `lock_timeout` 10 s and the ingest lock earlier than [`erase_principal`] alone did: ingest waits for the rest of the erase. The lock is
+/// an advisory lock no erase step takes in another order, and a timeout is retried like a deadlock (SQLSTATE 55P03).
 pub async fn erase_runs_of_subject(
     conn: &mut PgConnection,
     subject: Uuid,

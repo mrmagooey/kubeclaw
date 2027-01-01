@@ -6,7 +6,7 @@ Amended by `docs/specs/2026-12-25-v2-token-binding.md` (TS13: the token types no
 
 Amended by `docs/specs/2026-12-27-v2-scoped-egress-bound.md` (TS33, TS34: a `cidr` target must also lie inside `KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS`; the scope can narrow at layer 3 too).
 
-Amended by `docs/specs/2027-01-01-v2-task-bound-tool-calls.md` (TS8: the API-key start passes the bound task as `scope_from` for a direct tool call bound to a capability task, else nothing; TS6: a direct tool call ever bound to a task counts like an agent child row for `target_scope_too_late`; section 3: such a call inherits the task's scope).
+Amended by `docs/specs/2027-01-01-v2-task-bound-tool-calls.md` (TS8: the API-key start passes the bound task as `scope_from` for a direct tool call bound to a capability task, else nothing; TS6: a direct tool call bound to a task counts like an agent child row for `target_scope_too_late` while its run row exists; section 3: such a call inherits the task's scope).
 
 ## 1. Context and request
 

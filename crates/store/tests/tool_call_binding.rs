@@ -110,6 +110,17 @@ async fn bound_start(
     bound: &BoundTask,
     deadline_seconds: u64,
 ) -> CreateOutcome {
+    bound_start_capped(w, run_id, bound, deadline_seconds, task::MAX_RUNNING_TASKS_PER_PRINCIPAL).await
+}
+
+/// [`bound_start`] with the key user's running-task cap set to `cap`.
+async fn bound_start_capped(
+    w: &World,
+    run_id: Uuid,
+    bound: &BoundTask,
+    deadline_seconds: u64,
+    cap: i64,
+) -> CreateOutcome {
     let conversation_ref = format!("run:{run_id}");
     let conv = match conversation::create_api_conversation(
         &w.pool,
@@ -143,7 +154,7 @@ async fn bound_start(
         parent: None,
         scope_from: Some(bound.task),
         budget: None,
-        max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+        max_running_per_principal: cap,
     };
     let run = api_run(w.key, run_id, conv, &conversation_ref);
     task::create_bound_task_with_run(&w.pool, &new, &run, OWNER, LEASE, bound)
@@ -597,4 +608,18 @@ async fn erasing_the_subject_removes_its_bound_runs_and_scrubs_their_tasks() {
         (0, 0),
         "a second erase is a no-op"
     );
+}
+
+#[tokio::test]
+async fn a_bound_start_at_the_callers_running_cap_writes_nothing() {
+    let w = world().await;
+    let t = capability_task(&w, w.subject, "echo", "CapR-1", 3600).await;
+    unbound_run(&w, w.key).await;
+    let before = rows(&w).await;
+    let run_id = Uuid::new_v4();
+    let out = bound_start_capped(&w, run_id, &binding(&t), 60, 1).await;
+    assert!(matches!(out, CreateOutcome::TaskLimit), "{out:?}");
+    assert_eq!(rows(&w).await, before, "no born-cancelled row, no run row");
+    // The id was not burned: the same run id starts once the cap allows it.
+    created(bound_start(&w, run_id, &binding(&t), 60).await);
 }

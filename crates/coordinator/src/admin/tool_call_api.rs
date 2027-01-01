@@ -296,7 +296,6 @@ async fn delete_route(
     runs::finish(runs::delete(&state, &authed, &id, &uri, Kind::ToolCall).await)
 }
 
-/// The declarations of the direct tool-call routes (the shape of the agent-run routes with the tool call's own views).
 /// The error codes of `POST /v1/tool-calls`: every code of a start ([`super::agent_run_api::START_ERRORS`], shared with
 /// `POST /v1/agent-runs`) and the two of a task-bound call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D4), which only this route
 /// answers.
@@ -324,6 +323,7 @@ const TOOL_CALL_START_ERRORS: &[&str] = &[
     "invalid_bound_task",
 ];
 
+/// The declarations of the direct tool-call routes (the shape of the agent-run routes with the tool call's own views).
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;

@@ -218,8 +218,8 @@ async fn erase_principal_rows_once(
     c.approval_notices_removed = crate::approval_notice::delete_for_principal(&mut tx, user)
         .await
         .map_err(PrincipalEraseError::Db)?;
-    // docs/specs/2026-11-21-v2-subagents.md 4.7: the principal's subagent runs hold their task text and result preview. The egress rows of
-    // the calls bound to its tasks go first (they are found through the run rows; docs/specs/2027-01-01-v2-task-bound-tool-calls.md).
+    // Subagent runs hold task text and result previews (subagents spec 4.7); the egress rows of calls bound to the principal's tasks go first,
+    // found through the runs, which takes the ingest lock and 10 s lock_timeout this early (`erase_runs_of_subject`).
     c.egress_rows_removed = crate::egress::erase_runs_of_subject(&mut tx, user).await?;
     c.agent_runs_removed = sqlx::query("DELETE FROM agent_run WHERE principal = $1 OR subject_principal = $1")
         .bind(user)

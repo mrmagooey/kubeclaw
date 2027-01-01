@@ -63,8 +63,13 @@ Changes:
 - The call's deadline is at most the bound task's (in SQL). The call ends `failed` with `the task this call was bound to is no longer
   running` when the task stops or its user is no longer active: checked when a pending call is claimed, when a parked call resumes after
   its approval, and by the run's watcher.
-- A call ever bound to an unscoped task makes a later scope on that task `target_scope_too_late` (TS6: every run of a task shares its
-  scope; the call was an unscoped sibling). Set the scope (the first background start) before binding calls.
+- While a call bound to an unscoped task still has its run row, a later scope on that task is `target_scope_too_late` (TS6: every run of
+  a task shares its scope; the call was an unscoped sibling). The check reads the run rows: once the caller deletes an ended call
+  (`DELETE /v1/tool-calls/:id`) or the call is erased, the task can be scoped again. Set the scope (the first background start) before
+  binding calls.
+- A call parked on an approval is not watched: it outlives its task until its approval is decided or expires (it still counts against
+  the subject's API cap, and its own task row keeps the copied scope root, so the `kc-task-<root>` policy stays while that row runs); at
+  the resume it ends with the fixed text. A running call keeps its scoped broker token until the watcher's next poll sees the task end.
 
 Never changes: the admission and run principal is the caller. Every authorization (`api:tool_calls`, `task_call:<cap>`, `tool:<name>`,
 credentials, the ceiling), the key's tool scope, the argument schema and guards, the approval gate (the caller decides, never the
@@ -115,7 +120,9 @@ and their egress rows are deleted. The caller's erase removes its bound calls to
 
 Not erased with the subject: the caller's `authz_audit` rows (tool and resource names, run ids, never arguments), the task audit row
 (ids only) and metrics. An egress event that the broker reports after the erase for a bound call's Job finds no workload row and is
-stored as an event of the principal the broker reports (the caller), without the run id.
+stored as an event of the principal the broker reports (the caller). Rows written in the window of the erase itself can also survive
+under the caller with the deleted run's id: an ingest that committed after the bound rows were deleted, or a Job's workload row
+registered by a call still starting. They name no subject and hold no arguments.
 
 ### D7. Audit
 
@@ -135,7 +142,9 @@ stored as an event of the principal the broker reports (the caller), without the
   T1's rule is a grant. Host targets stay broker-only.
 - T3 Existence oracle. The grant is checked before any task read; one 404 text; the integration 403 only after the grant passed.
 - T4 Resource use against the subject. The integration spends the subject's `agent_run` and `task_create` quota and API cap and can
-  block the subject's own API runs, limited to subjects with a running task of a granted capability. Risk 633 (with T1).
+  block the subject's own API runs, limited to subjects with a running task of a granted capability. Tokens spent on a start that then
+  loses the race (the task stops, or the caller's running cap fills, between the check and the insert) are not refunded. A call bound
+  early to an unscoped task also keeps the capability from scoping that task while its run row exists. Risk 633 (with T1).
 - T5 Erasure completeness. D6 and the `FOR SHARE` lock on the subject's user row. Residuals in D6.
 - T6 Lifetime. Deadline capped in SQL; checked at claim, at resume and by the watcher. The copied-scope task keeps `kc-task-<root>` only
   while the call runs.

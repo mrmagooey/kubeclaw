@@ -558,6 +558,12 @@ impl TurnAgentLauncher {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
                 return Ok(Refused(lost_cap_refusal(key_sent, limit)));
             }
+            // A bound call that lost the caller's running cap after the headroom read: nothing was written (no row to audit), so the key is
+            // not used up and the text does not say it is.
+            Ok(CreateOutcome::TaskLimit) if bound.is_some() => {
+                drop_created_conversation(deps, conversation_id, created_conversation).await;
+                return Ok(Refused(lost_cap_refusal(false, limit)));
+            }
             // The bound task stopped (or its user was disabled) after the check: nothing was written, the key is not burned.
             Ok(CreateOutcome::ParentNotRunning) if bound.is_some() => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;

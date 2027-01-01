@@ -516,7 +516,8 @@ pub enum CreateOutcome {
     TooManyChildren,
     /// `parent` set: the parent's nested-call budget is spent; nothing was written.
     TaskBudgetExceeded,
-    /// `parent` set: the user's running cap is reached; nothing was written (a born-cancelled row would burn the key).
+    /// `parent` set, or a task-bound direct tool call: the user's running cap is reached; nothing was written (a born-cancelled row
+    /// would burn the key).
     TaskLimit,
     /// `parent` set: the entry needs a target scope and the parent has none; nothing was written or spent.
     TargetScopeRequired,
@@ -703,7 +704,9 @@ async fn create_task_inner(
         .await?;
     let mut refuse = new.refuse;
     if refuse.is_none() && principal_at_cap(&mut tx, new.principal, new.max_running_per_principal).await? {
-        if new.parent.is_some() {
+        // A parent-linked start and a task-bound direct tool call write nothing here: a born-cancelled row would burn the key (and a bound
+        // call's run row is inserted only with a created task).
+        if new.parent.is_some() || bound.is_some() {
             return Ok(CreateOutcome::TaskLimit);
         }
         refuse = Some("task_limit");
@@ -986,9 +989,9 @@ async fn scope_refusal(
     })
 }
 
-/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md), or any direct tool call ever bound to
-/// it (docs/specs/2027-01-01-v2-task-bound-tool-calls.md: such a call was an unscoped sibling, so a later scope would not cover every run
-/// of the task). Job and capability tasks are not child rows (no `parent_task_id`).
+/// Any agent child row of the task, ended or not (docs/specs/2026-12-24-v2-task-target-scope.md), or any direct tool call bound to it
+/// whose run row still exists (docs/specs/2027-01-01-v2-task-bound-tool-calls.md: such a call was an unscoped sibling, so a later scope
+/// would not cover every run of the task; a deleted or erased call no longer counts). Job and capability tasks are not child rows (no `parent_task_id`).
 async fn has_agent_child(ex: impl sqlx::PgExecutor<'_>, id: TaskId) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM task WHERE parent_task_id = $1 AND source = 'agent') \

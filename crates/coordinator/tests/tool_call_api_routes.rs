@@ -1440,6 +1440,20 @@ async fn a_bound_call_needs_the_task_call_grant() {
         1,
         "the decision is audited"
     );
+    // Without the grant a task that does not exist gets the same answer: the refusal tells nothing about the task.
+    let unknown = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "No-such-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (unknown.status, unknown.body.clone()),
+        (r.status, r.body.clone()),
+        "identical for an existing and a missing task"
+    );
+    assert_eq!(audit(&w, "task_call:echo", "deny").await, 2);
     // Granted to the user but not in the channel's ceiling: the same refusal.
     grant_task_call(&w, w.ann, "echo", true, false).await;
     let r = call(
@@ -1455,7 +1469,7 @@ async fn a_bound_call_needs_the_task_call_grant() {
         "{}",
         r.body
     );
-    assert_eq!(audit(&w, "task_call:echo", "deny").await, 2);
+    assert_eq!(audit(&w, "task_call:echo", "deny").await, 3);
     assert_eq!(rows(&w).await, before, "nothing written");
     assert_eq!(
         count(&w.pool, "SELECT count(*) FROM quota_bucket").await,

@@ -1278,6 +1278,16 @@ async fn bound_call(pool: &PgPool, key: PrincipalId, bound: &kubeclaw_store::age
         .execute(pool)
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO egress_event (source, scope, entry, dest, reason, count, principal, agent_run_id, first_seen, last_seen) \
+         VALUES ('broker', $1, 'scope-other', 'd:443', 'out_of_scope', 1, $2, $3, now(), now())",
+    )
+    .bind(format!("run:{id}"))
+    .bind(key.0)
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
     id
 }
 
@@ -1346,6 +1356,7 @@ async fn erasing_the_subject_erases_calls_bound_to_its_tasks() {
     for id in [ended, running] {
         assert_eq!(n(&pool, "SELECT count(*) FROM agent_run WHERE id = $1", id).await, 0, "the bound run is gone");
         assert_eq!(n(&pool, "SELECT count(*) FROM egress_workload WHERE agent_run_id = $1", id).await, 0, "its egress rows are gone");
+        assert_eq!(n(&pool, "SELECT count(*) FROM egress_event WHERE agent_run_id = $1", id).await, 0, "its egress events are gone");
         assert_eq!(n(&pool, "SELECT count(*) FROM task WHERE id = $1 AND status = 'running'", id).await, 0, "its task is not running");
         assert_eq!(
             n(&pool, "SELECT count(*) FROM task WHERE id = $1 AND description LIKE '%SECRET-ARG%'", id).await,
