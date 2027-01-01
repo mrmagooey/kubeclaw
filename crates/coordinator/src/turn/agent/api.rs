@@ -896,7 +896,10 @@ mod tests {
             ApiRefusal::BoundTaskNotFound,
         ];
         for r in all {
-            assert!(matches!(r.status(), 400 | 403 | 404 | 409 | 429 | 503), "{r:?}");
+            assert!(
+                matches!(r.status(), 400 | 403 | 404 | 409 | 429 | 503),
+                "{r:?}"
+            );
             assert!(!r.code().is_empty() && !r.text().is_empty(), "{r:?}");
             assert!(
                 run_metrics::API_OUTCOMES.contains(&r.metric_outcome()),
