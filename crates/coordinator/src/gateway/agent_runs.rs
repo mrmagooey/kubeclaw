@@ -135,6 +135,25 @@ async fn invalid_body(
     }
 }
 
+/// The deny row's reason of a refused `max_iterations` (its audit code is `invalid_max_iterations`, the part before `:`).
+const INVALID_MAX_ITERATIONS_TEXT: &str = "invalid_max_iterations: max_iterations is not valid";
+
+/// A start's `max_iterations` that is malformed or above the profile's limit: its deny row, then the 400
+/// `invalid_max_iterations: <why>`.
+pub(super) async fn invalid_max_iterations(
+    state: &GatewayState,
+    principal: kubeclaw_store::PrincipalId,
+    via: &str,
+    resource: &str,
+    agent_run: Option<uuid::Uuid>,
+    why: &str,
+) -> Result<Response, Reason> {
+    match refuse(state, principal, via, resource, Reason::InvalidRequest(INVALID_MAX_ITERATIONS_TEXT), agent_run).await {
+        Reason::Internal => Err(Reason::Internal),
+        _ => Ok(custom(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("invalid_max_iterations: {why}"))),
+    }
+}
+
 /// The 503 of a launcher that is not wired (or was dropped), after its deny row was written.
 pub(super) async fn unavailable(
     state: &GatewayState,
@@ -221,10 +240,15 @@ async fn read_run_body(
     };
     match crate::turn::agent::validate_run_body(&arguments) {
         Ok(body) => Ok(body),
-        Err(text) => match text.strip_prefix(crate::turn::agent::TARGET_SCOPE_INVALID_PREFIX) {
-            Some(why) => Err(Box::new(invalid_scope(state, principal, via, agent_run, why).await)),
-            None => Err(refused(text).await),
-        },
+        Err(text) => {
+            if let Some(why) = text.strip_prefix(crate::turn::agent::TARGET_SCOPE_INVALID_PREFIX) {
+                return Err(Box::new(invalid_scope(state, principal, via, agent_run, why).await));
+            }
+            if let Some(why) = text.strip_prefix(crate::turn::agent::MAX_ITERATIONS_INVALID_PREFIX) {
+                return Err(Box::new(flatten(invalid_max_iterations(state, principal, via, RESOURCE, agent_run, why).await)));
+            }
+            Err(refused(text).await)
+        }
     }
 }
 

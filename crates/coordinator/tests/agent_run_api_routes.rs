@@ -2098,6 +2098,40 @@ async fn a_run_started_while_enabled_can_be_cancelled_and_deleted_after_the_flag
 // ------------------------------------------------------------------------------------------------ errors in order
 
 #[tokio::test]
+async fn max_iterations_above_the_profile_is_a_400_naming_its_field() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    let invalid = run_metrics::api_runs_total("invalid");
+    let mut body = start_body("t");
+    body["max_iterations"] = json!(11);
+    let r = post_start(&w, &w.ann_token, body.clone(), Some("k")).await;
+    assert_eq!(
+        (
+            r.status,
+            r.code(),
+            r.body["field"].as_str(),
+            r.body["message"].as_str()
+        ),
+        (
+            400,
+            Some("invalid_max_iterations"),
+            Some("max_iterations"),
+            Some("max_iterations is above this profile's limit")
+        ),
+        "the profile's limit (10) is not revealed: {}",
+        r.body
+    );
+    assert_eq!(run_metrics::api_runs_total("invalid") - invalid, 1);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM task").await, 0);
+    // The twin: the same key with a value within the limit starts (the key was not burned).
+    body["max_iterations"] = json!(10);
+    assert_eq!(
+        post_start(&w, &w.ann_token, body, Some("k")).await.status,
+        202
+    );
+}
+
+#[tokio::test]
 async fn start_refusals_come_in_the_documented_order() {
     let _s = SERIAL.lock().await;
     let w = world_full(vec![], FULL, true, false, |s| s).await;
@@ -2154,6 +2188,11 @@ async fn start_refusals_come_in_the_documented_order() {
             Some("colour"),
             "unexpected argument `colour`",
         ),
+        (
+            json!({"profile": "general", "task": "t", "max_iterations": 0}),
+            Some("max_iterations"),
+            "max_iterations must be an integer from 1 to 100",
+        ),
         (json!([1]), None, "arguments must be an object"),
     ] {
         let r = post_start(&w, &w.ann_token, body.clone(), Some("k")).await;
@@ -2191,7 +2230,7 @@ async fn start_refusals_come_in_the_documented_order() {
     assert_eq!(not_json.status().as_u16(), 400);
     assert_eq!(
         run_metrics::api_runs_total("invalid") - invalid,
-        3 + 8 + 1,
+        3 + 9 + 1,
         "every 400 after the gate counts as invalid"
     );
     // 3. a valid request with no live starter is 503, and counts as unavailable.

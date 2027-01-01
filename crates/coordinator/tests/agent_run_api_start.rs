@@ -21,7 +21,9 @@ use kubeclaw_coordinator::turn::agent::api::{
     api_run_id, lost_cap_refusal, ApiRefusal, ApiRunStarter, ApiStartOutcome, ApiStartRequest,
 };
 use kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher;
-use kubeclaw_coordinator::turn::agent::{run_metrics, validate_api_start, ApiStart};
+use kubeclaw_coordinator::turn::agent::{
+    calls_left_note, run_metrics, validate_api_start, ApiStart,
+};
 use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::TurnDeps;
@@ -286,6 +288,7 @@ fn req(principal: PrincipalId, key: Option<&str>, task: &str, approvals: bool) -
             deadline_seconds: None,
             approvals,
             tool_call: None,
+            max_iterations: None,
         },
         api_key: None,
     }
@@ -1056,6 +1059,97 @@ async fn quota_refusals_write_no_task_or_conversation_and_do_not_burn_the_key() 
 
 // ------------------------------------------------------------------------------------------------ failures and races
 
+async fn start_lowered(w: &W, key: &str, max_iterations: u32) -> ApiStartOutcome {
+    let mut r = req(w.ann, Some(key), "t", false);
+    r.start.max_iterations = Some(max_iterations);
+    tokio::time::timeout(WAIT, w.launcher.start(r))
+        .await
+        .expect("a start must not hang")
+}
+
+#[tokio::test]
+async fn max_iterations_above_the_profile_is_a_400_that_writes_nothing() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    for kind in ["agent_run", "task_create"] {
+        sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES ($1, NULL, $2, 5, 5, 0, now())")
+            .bind(w.ann.0)
+            .bind(kind)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let untouched = bucket_tokens(&w.pool).await;
+    let invalid = run_metrics::api_runs_total("invalid");
+    // The profile `general` has max_iterations 10 (under the default ceiling 25).
+    let r = refusal_of(start_lowered(&w, "k", 11).await);
+    assert_eq!(r, ApiRefusal::MaxIterationsAbove);
+    assert_eq!(
+        (r.status(), r.code(), r.text().as_str()),
+        (
+            400,
+            "invalid_max_iterations",
+            "max_iterations is above this profile's limit"
+        )
+    );
+    assert_eq!(run_metrics::api_runs_total("invalid") - invalid, 1);
+    assert_eq!(
+        (
+            tasks(&w.pool).await,
+            conversations(&w.pool).await,
+            run_rows(&w.pool).await
+        ),
+        (0, 0, 0),
+        "nothing written"
+    );
+    assert_eq!(
+        bucket_tokens(&w.pool).await,
+        untouched,
+        "no quota token spent"
+    );
+    // Twin: the same key (never burned) starts with a value within the limit.
+    let run = run_of(start_lowered(&w, "k", 2).await);
+    assert_eq!(run.row.profile_snapshot["max_iterations"], 2);
+}
+
+#[tokio::test]
+async fn a_lowered_max_iterations_is_stored_and_ends_the_run_there() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![
+        tool_call("c1", "plain"),
+        tool_call("c2", "plain"),
+        tool_call("c3", "plain"),
+        text("REPORT"),
+    ])
+    .await;
+    let run = run_of(start_lowered(&w, "k", 2).await);
+    assert_eq!(
+        run.row.profile_snapshot["max_iterations"], 2,
+        "the snapshot is the profile as this run uses it"
+    );
+    let profile_row: i32 =
+        sqlx::query_scalar("SELECT max_iterations FROM agent_profile WHERE name = 'general'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(profile_row, 10, "the profile itself is unchanged");
+    start_runs(&w.deps).await;
+    idle(&w.deps).await;
+    let (status, iterations): (String, i32) =
+        sqlx::query_as("SELECT status, iterations FROM agent_run WHERE id = $1")
+            .bind(run.row.id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), iterations), ("max_iterations", 2));
+    let reqs = w.llm.requests();
+    assert_eq!(reqs.len(), 3, "two working calls, then the report call");
+    let sys = |i: usize| reqs[i].system.clone().unwrap();
+    assert!(sys(0).ends_with(&calls_left_note(2).unwrap()), "{}", sys(0));
+    assert!(sys(1).ends_with(&calls_left_note(1).unwrap()), "{}", sys(1));
+    assert!(reqs[2].tools.is_empty());
+}
+
 #[tokio::test]
 async fn a_failed_run_insert_removes_the_created_conversation_and_cancels_the_task() {
     let _s = SERIAL.lock().await;
@@ -1795,6 +1889,7 @@ async fn admission_never_reads_the_conversation_of_its_context() {
         deadline_seconds: None,
         approvals: true,
         tool_call: None,
+        max_iterations: None,
     };
     let mut effective = Vec::new();
     // A nil placeholder (what the starter uses), an unrelated random id and the id of a REAL other conversation admit identically.

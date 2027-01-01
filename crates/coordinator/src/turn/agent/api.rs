@@ -105,6 +105,9 @@ pub enum ApiRefusal {
     StartBusy,
     /// 503 `agent_run_api_unavailable`: the `kubeclaw-api` instance does not exist.
     Unavailable,
+    /// 400 `invalid_max_iterations`: the start's `max_iterations` is above the profile's effective limit (not revealed). Nothing was
+    /// spent and the key is not burned.
+    MaxIterationsAbove,
 }
 
 impl ApiRefusal {
@@ -116,6 +119,7 @@ impl ApiRefusal {
             }
             ApiRefusal::TooManyRuns | ApiRefusal::Quota(_) | ApiRefusal::Capacity(_) => 429,
             ApiRefusal::Unavailable | ApiRefusal::StartBusy => 503,
+            ApiRefusal::MaxIterationsAbove => 400,
         }
     }
 
@@ -130,6 +134,7 @@ impl ApiRefusal {
             ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => "request_in_progress",
             ApiRefusal::StartBusy => "start_busy",
             ApiRefusal::Unavailable => "agent_run_api_unavailable",
+            ApiRefusal::MaxIterationsAbove => "invalid_max_iterations",
         }
     }
 
@@ -144,6 +149,7 @@ impl ApiRefusal {
             ApiRefusal::StartInProgress => START_IN_PROGRESS_TEXT.to_string(),
             ApiRefusal::StartBusy => START_BUSY_TEXT.to_string(),
             ApiRefusal::Unavailable => UNAVAILABLE_TEXT.to_string(),
+            ApiRefusal::MaxIterationsAbove => super::MAX_ITERATIONS_ABOVE_PROFILE.to_string(),
         }
     }
 
@@ -157,6 +163,7 @@ impl ApiRefusal {
             ApiRefusal::TooManyRuns | ApiRefusal::Capacity(_) => "capped",
             ApiRefusal::Quota(_) => "quota",
             ApiRefusal::Unavailable | ApiRefusal::StartBusy => "unavailable",
+            ApiRefusal::MaxIterationsAbove => "invalid",
         }
     }
 }
@@ -402,10 +409,7 @@ impl TurnAgentLauncher {
         // 4 to 7. Profile, mode and model; the API cap; the task caps (read-only); the `agent_run` quota; the tools the run may call.
         let adm = match admit_for_api(deps, ctx, start, run_id).await? {
             ApiAdmit::Admitted(adm) => *adm,
-            ApiAdmit::NotAvailable => return Ok(Refused(ApiRefusal::AgentNotAvailable)),
-            ApiAdmit::TooManyRuns => return Ok(Refused(ApiRefusal::TooManyRuns)),
-            ApiAdmit::Quota(text) => return Ok(Refused(ApiRefusal::Quota(text))),
-            ApiAdmit::Capacity(text) => return Ok(Refused(ApiRefusal::Capacity(text))),
+            other => return Ok(Refused(api_refusal(other))),
         };
         let deadline_seconds =
             anyhow::Context::context(adm.deadline, "an API admission carries its deadline")?;
@@ -607,6 +611,17 @@ impl TurnAgentLauncher {
     }
 }
 
+/// The refusal of an admission that did not admit.
+fn api_refusal(admit: ApiAdmit) -> ApiRefusal {
+    match admit {
+        ApiAdmit::NotAvailable | ApiAdmit::Admitted(_) => ApiRefusal::AgentNotAvailable,
+        ApiAdmit::TooManyRuns => ApiRefusal::TooManyRuns,
+        ApiAdmit::Quota(text) => ApiRefusal::Quota(text),
+        ApiAdmit::Capacity(text) => ApiRefusal::Capacity(text),
+        ApiAdmit::MaxIterationsAbove => ApiRefusal::MaxIterationsAbove,
+    }
+}
+
 /// The refusal of a `create_task` that lost the per-user running cap to a concurrent start of a non-API source after the headroom read:
 /// the task row was born cancelled, so a key that was sent is burned.
 pub fn lost_cap_refusal(key_sent: bool, limit: i64) -> ApiRefusal {
@@ -754,9 +769,10 @@ mod tests {
             ApiRefusal::StartInProgress,
             ApiRefusal::StartBusy,
             ApiRefusal::Unavailable,
+            ApiRefusal::MaxIterationsAbove,
         ];
         for r in all {
-            assert!(matches!(r.status(), 403 | 409 | 429 | 503), "{r:?}");
+            assert!(matches!(r.status(), 400 | 403 | 409 | 429 | 503), "{r:?}");
             assert!(!r.code().is_empty() && !r.text().is_empty(), "{r:?}");
             assert!(
                 run_metrics::API_OUTCOMES.contains(&r.metric_outcome()),

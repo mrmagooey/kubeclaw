@@ -6,7 +6,9 @@
 //! No budget unit is taken here: the parent's nested-call unit is spent inside the store transaction that inserts the child, so a refused
 //! start spends nothing. Every refusal after the principal is known writes a deny row through `refuse()` (the launcher's own policy
 //! denial is already audited and writes no second row).
-use super::agent_runs::{custom, permission_denied, unavailable, BODY_CAP_BYTES, RESOURCE};
+use super::agent_runs::{
+    custom, invalid_max_iterations, permission_denied, unavailable, BODY_CAP_BYTES, RESOURCE,
+};
 use super::error::Reason;
 use super::permits::{Pool, RoutePermit};
 use super::wire::read_capped_body_with;
@@ -252,6 +254,10 @@ async fn answer(
         BackgroundRunOutcome::TargetScopeTooLate => {
             refused(state, principal, via, resource, Reason::TargetScopeTooLate).await
         }
+        BackgroundRunOutcome::MaxIterationsAbove => {
+            let why = crate::turn::agent::MAX_ITERATIONS_ABOVE_PROFILE;
+            invalid_max_iterations(state, principal, via, resource, None, why).await
+        }
         BackgroundRunOutcome::Internal => Err(Reason::Internal),
     }
 }
@@ -300,6 +306,7 @@ pub(crate) async fn start(
             max_nested_calls,
             target_scope: body.target_scope,
             scope_required,
+            max_iterations: body.max_iterations,
         })
         .await;
     answer(state, principal, &via, &resource, outcome).await
