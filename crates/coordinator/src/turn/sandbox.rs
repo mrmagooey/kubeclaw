@@ -29,6 +29,13 @@ pub const MAX_AUTHORIZATION_CHECKS: usize = 64;
 pub const MAX_LISTED_COMMANDS: usize = 20;
 /// Refusal texts (model-visible).
 pub const NO_SUCH_SANDBOX: &str = "no such sandbox";
+/// Why a call to the tool on a turn that was not offered it is refused (`<tool> is not offered on this turn: <reason>`). Computed
+/// from the deployment switch and the turn's kind only: the last one covers grants, the channel ceiling, task-scoped hiding, network
+/// readiness and listing errors alike, so nothing about a sandbox the principal may not use is revealed.
+pub const SANDBOX_SWITCHED_OFF: &str = "sandbox execution is switched off in this deployment";
+pub const SANDBOX_NO_USER: &str = "no user is present on this turn to answer an approval";
+pub const SANDBOX_NOT_IN_RUN: &str = "it is not offered in this run";
+pub const SANDBOX_NONE_AVAILABLE: &str = "no sandbox you may use is available here";
 /// A task-scoped sandbox or volume outside a background run (TW4): the whole model-visible text.
 pub const BACKGROUND_ONLY: &str = "available only in background runs";
 /// A task-scoped sandbox in a context without a conversation.
@@ -388,6 +395,7 @@ impl SandboxEntry {
                 work_mib: self.limits.work_mib,
             }),
             volumes: self.volumes.clone(),
+            network: None,
         }
     }
 }

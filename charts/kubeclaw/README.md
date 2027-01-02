@@ -108,6 +108,10 @@ shred -u /tmp/kubeclaw-admin-password   # keep a copy somewhere safe first: it i
 | `network.restrictedDnsIP`, `network.brokerDnsIP` | `10.96.0.53`, `10.96.0.54` | fixed IPs inside `serviceCIDR`; distinct per release in one cluster; `docs/INSTALL.md` step 3 explains when to change them |
 | `coordinator.model` | empty | `KUBECLAW_MODEL`; unset when empty |
 | `coordinator.extraEnv` | `[]` | extra coordinator variables, a list of `{name, value}` (strings); the way a chart install sets the optional-feature variables of `docs/INSTALL.md` |
+| `coordinator.adminClients` | `[]` | NetworkPolicy peers added to the 9002 rule of `coordinator-gateway-ingress` (admin clients in other namespaces); one peer with both selectors is an AND |
+| `coordinator.extraVolumes` | `[]` | volumes added to the coordinator pod, verbatim (Kubernetes volume objects); names must not collide with the chart's (`tmp`, `catalog`, `signing-key`, `service-policy`) |
+| `coordinator.extraVolumeMounts` | `[]` | mounts added to the coordinator container, verbatim; the files must be readable by uid/gid 65532 |
+| `coordinator.egressProfiles` | empty | the egress profiles JSON file (`--set-file coordinator.egressProfiles=profiles.json`); non-empty renders the ConfigMap `kubeclaw-egress-profiles`, its directory mount at `/etc/kubeclaw/egress-profiles` (never `subPath`, so changes of the file reach the pod) and `KUBECLAW_EGRESS_PROFILES_PATH`. Restart the coordinator after a change (the file is read at start); each profile's NetworkPolicy is yours to apply. While it is set, `KUBECLAW_EGRESS_PROFILES_PATH` in `coordinator.extraEnv` fails the render |
 | `coordinator.ha.enabled` | `false` | active/active coordinators: `replicas` pods, RollingUpdate (`maxSurge: 1`, `maxUnavailable: 0`), `KUBECLAW_COORDINATOR_MODE=active`, `KUBECLAW_POD_IP`, topology spread across nodes (`ScheduleAnyway`), a PodDisruptionBudget (`maxUnavailable: 1`) and peer NetworkPolicy rules (`app: coordinator`, TCP 9002 and 9003). Needs a CNI that enforces NetworkPolicy. Off renders the single-replica Recreate Deployment unchanged |
 | `coordinator.ha.replicas` | `3` | coordinator replicas when `ha.enabled`; below 2 fails the render |
 | `coordinator.ha.drainSeconds` | `120` | `KUBECLAW_COORDINATOR_DRAIN_SECONDS` (0 to 600; outside it fails the render); `terminationGracePeriodSeconds` is this plus 45 |
@@ -127,7 +131,17 @@ shred -u /tmp/kubeclaw-admin-password   # keep a copy somewhere safe first: it i
 | `bootstrap.adminPasswordSecret` | empty | the hook's Secret name; empty renders no hook |
 | `bootstrap.adminPasswordKey`, `bootstrap.adminUsername` | `password`, `admin` | key in that Secret and the account name |
 
-The optional components (egress profiles, backups, and so on) are not values: use the kustomize path or a post-renderer. What the chart does
+**Mounting a CA bundle** (for `https` capability endpoints; the listener certificate and key mount the same way, but listener TLS also
+needs `scheme: HTTPS` on the coordinator probes, which is not a value: use a post-renderer for that):
+
+```yaml
+coordinator:
+  extraVolumes: [{name: cap-ca, secret: {secretName: capability-ca, defaultMode: 288}}]
+  extraVolumeMounts: [{name: cap-ca, mountPath: /etc/kubeclaw/capability-ca, readOnly: true}]
+  extraEnv: [{name: KUBECLAW_CAPABILITY_CA_BUNDLE, value: /etc/kubeclaw/capability-ca/ca.pem}]
+```
+
+The optional components (backups and so on) are not values: use the kustomize path or a post-renderer. What the chart does
 not ship: no channel adapter (the images are `kubeclaw-broker`, `kubeclaw-coordinator` and `kubeclaw-operator`; the Helm path ends at an admin
 account, and the first chat needs an adapter you build or deploy yourself, `docs/INSTALL.md` step 12), and the images are built for one
 architecture, x86_64 (amd64). A live turn through the chart is not tested: `scripts/chart/e2e-install.sh` stops at the admin login and

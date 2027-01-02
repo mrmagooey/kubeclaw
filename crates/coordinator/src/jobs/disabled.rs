@@ -20,6 +20,14 @@ fn refusal() -> JobResult {
 
 #[async_trait]
 impl JobRunner for DisabledJobRunner {
+    /// `Unbound` for every row, as before declared profile requirements existed: this runner holds no profiles, so the trait
+    /// default would read a declaring tool as `Missing` and refuse it with a false "no egress profile binds it", even when the
+    /// operator's file binds it. Every call reaches the "tool execution is disabled" answer instead. A `network: profile` sandbox
+    /// stays refused at admission by its `Unbound` arm, exactly as before.
+    fn egress_gate(&self, _tool: &ToolManifestRow) -> crate::egress::EgressGate {
+        crate::egress::EgressGate::Unbound
+    }
+
     async fn run(
         &self,
         _tool: &ToolManifestRow,
@@ -66,6 +74,7 @@ mod tests {
             turn_id: "turn".into(),
             workspace: "/w".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let r = DisabledJobRunner
@@ -95,5 +104,23 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(r, JobResult::Error { .. }));
+    }
+
+    /// With no cluster, a tool that declares `network: "profile"` is not refused for a missing binding (this runner holds no
+    /// profiles, so that would be false); its call gets the disabled answer like any other.
+    #[tokio::test]
+    async fn a_declaring_tool_is_not_read_as_missing_a_binding() {
+        let mut tool: ToolManifestRow = serde_json::from_value(serde_json::json!({
+            "name": "t", "image": "i", "description": "d", "args_json_schema": {},
+            "credentials": [], "resources": {}, "timeout_seconds": 5, "needs_workspace": false
+        }))
+        .unwrap();
+        tool.network = Some(kubeclaw_store::registry::ToolNetwork::Profile);
+        assert_eq!(DisabledJobRunner.egress_gate(&tool), crate::egress::EgressGate::Unbound);
+        assert_eq!(
+            crate::jobs::FakeJobRunner::new(Default::default()).egress_gate(&tool),
+            crate::egress::EgressGate::Missing,
+            "control: a runner that holds (no) profiles reads it as missing"
+        );
     }
 }

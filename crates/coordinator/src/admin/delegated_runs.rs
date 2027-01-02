@@ -7,7 +7,7 @@
 //!   owner routes do not show either, are not served (the store queries filter by that instance, as the owner queries do). A target's
 //!   own `/v1/agent-runs` and `/v1/tool-calls` list is one kind each; the delegated list merges them, newest first.
 //! - An agent run is the owner's run view: the list item (no task, no result), and on `GET :id` the full view with the task text and
-//!   result (accepted in D6: model or user text), without `pending_approval_id` (D6: no id that leads to the arguments).
+//!   result (accepted in D6: model or user text), without `pending_approval_id` or `last_approval` (D6: no id that leads to the arguments).
 //! - A direct tool call (profile `kubeclaw-tool-call`) is shown by tool NAME, status, timestamps, deadline, approvals flag and API key
 //!   only. Its arguments and its result are withheld (D6): nothing is derived from the task's `arguments` or from the result text, and
 //!   the pending approval id of a waiting call is not shown either.
@@ -157,6 +157,7 @@ async fn full_agent_run(
     // D6: the id of the approval a waiting run is parked on is not shown (it would lead to the arguments elsewhere).
     if let Some(o) = v.as_object_mut() {
         o.remove("pending_approval_id");
+        o.remove("last_approval");
     }
     Ok(v)
 }
@@ -241,6 +242,7 @@ mod tests {
             "is_error",
             "task",
             "pending_approval_id",
+            "last_approval",
         ] {
             assert!(v.get(absent).is_none(), "{absent}");
         }

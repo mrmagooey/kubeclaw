@@ -90,7 +90,7 @@ const MATRIX: [(&str, [&str; 5]); 13] = [
     ),
     (
         "`POST /v1/tool-calls`",
-        ["yes", "yes", "yes", "lever", "n/a"],
+        ["yes", "yes", "yes", "lever", "lever"],
     ),
     (
         "A nested `/mcp` call, user mode",

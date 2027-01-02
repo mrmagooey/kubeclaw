@@ -286,9 +286,24 @@ fn op_agent_run_item() -> Value {
 }
 
 /// The operator's view of a direct tool call: it names the tool and withholds the task, the result, the preview and the attachments.
+/// The keys of a task-bound direct tool call in the operator views (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the bound task
+/// with its id and the subject as a full user reference; both `null` for an unbound call.
+fn op_binding(p: &mut Vec<(&'static str, Value)>) {
+    p.push((
+        "bound_task",
+        nullable(obj(vec![
+            ("id", uuid()),
+            ("capability", string()),
+            ("external_id", string()),
+        ])),
+    ));
+    p.push(("subject", nullable(r("UserRef"))));
+}
+
 fn op_tool_call_item() -> Value {
     let mut p = op_run_base("tool_call");
     p.push(("tool", nullable(string())));
+    op_binding(&mut p);
     obj(p)
 }
 
@@ -334,6 +349,7 @@ fn op_agent_run() -> Value {
 fn op_tool_call() -> Value {
     let mut p = op_run_base("tool_call");
     p.push(("tool", nullable(string())));
+    op_binding(&mut p);
     op_run_detail(p)
 }
 

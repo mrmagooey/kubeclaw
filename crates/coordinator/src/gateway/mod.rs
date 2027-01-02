@@ -128,6 +128,14 @@ pub(crate) const CHAT_ENV: OperationEnv = OperationEnv {
     default_path: DEFAULT_CHAT_PATH,
 };
 
+/// [`GatewayConfig::model_lines`] for one upstream-backed operation (`route` is the gateway's route, not the upstream path).
+fn upstream_line(env: &OperationEnv, route: &str, cfg: Option<&UpstreamConfig>) -> String {
+    match cfg {
+        Some(c) => format!("gateway {route} allows models [{}] ({})", c.models.join(", "), env.models),
+        None => format!("gateway {route} is not configured ({} unset)", env.upstream),
+    }
+}
+
 /// A conservative catalog id: lowercase ASCII letters, digits, `-` and `_`; 1..=63 characters.
 fn valid_catalog_id(s: &str) -> bool {
     !s.is_empty()
@@ -434,6 +442,24 @@ impl GatewayConfig {
     pub fn check_catalog(&self, catalog: &kubeclaw_broker::Catalog) -> anyhow::Result<()> {
         check_upstream_catalog(catalog, &EMBEDDINGS_ENV, self.embeddings.as_ref())?;
         check_upstream_catalog(catalog, &CHAT_ENV, self.chat.as_ref())
+    }
+
+    /// One startup log line per operation naming its effective model allow-list and the variable it came from. Call it on the
+    /// RAW config (before [`Self::with_default_model`]) so a defaulted `/v1/messages` list can say so. Each list gates only its
+    /// own route.
+    pub fn model_lines(&self, coordinator_model: &str) -> Vec<String> {
+        const MESSAGES: &str = "KUBECLAW_GATEWAY_ALLOWED_MODELS";
+        let effective = self.clone().with_default_model(coordinator_model).allowed_models;
+        let source = if self.allowed_models.is_empty() {
+            format!("{MESSAGES} unset: the coordinator model")
+        } else {
+            MESSAGES.to_string()
+        };
+        vec![
+            format!("gateway /v1/messages allows models [{}] ({source})", effective.join(", ")),
+            upstream_line(&CHAT_ENV, "/v1/chat/completions", self.chat.as_ref()),
+            upstream_line(&EMBEDDINGS_ENV, "/v1/embeddings", self.embeddings.as_ref()),
+        ]
     }
 
     /// The default allow-list is `[TurnDeps.model]` (spec §4.4).
@@ -2050,6 +2076,33 @@ mod tests {
             vec!["a", "b", "c"],
             "explicit list wins"
         );
+    }
+
+    #[test]
+    fn model_lines_name_each_operation_its_variable_and_the_default() {
+        let d = GatewayConfig::from_lookup(|_| None).unwrap();
+        let lines = d.model_lines("m1");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("/v1/messages") && lines[0].contains("[m1]") && lines[0].contains("unset"), "{lines:?}");
+        assert!(lines[0].contains("KUBECLAW_GATEWAY_ALLOWED_MODELS"), "{lines:?}");
+        assert!(lines[1].contains("/v1/chat/completions") && lines[1].contains("not configured"), "{lines:?}");
+        assert!(lines[1].contains(CHAT_UPSTREAM_ENV), "{lines:?}");
+        assert!(lines[2].contains("/v1/embeddings") && lines[2].contains("not configured"), "{lines:?}");
+        assert!(lines[2].contains(EMBEDDINGS_UPSTREAM_ENV), "{lines:?}");
+
+        let env = |k: &str| match k {
+            "KUBECLAW_GATEWAY_ALLOWED_MODELS" => Some("a,b".to_string()),
+            CHAT_UPSTREAM_ENV => Some("chat-up".to_string()),
+            CHAT_MODELS_ENV => Some("c".to_string()),
+            _ => None,
+        };
+        let c = GatewayConfig::from_lookup(env).unwrap();
+        let lines = c.model_lines("m1");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("[a, b]") && lines[0].contains("(KUBECLAW_GATEWAY_ALLOWED_MODELS)"), "{lines:?}");
+        assert!(!lines[0].contains("unset") && !lines[0].contains("m1"), "{lines:?}");
+        assert!(lines[1].contains("/v1/chat/completions allows models [c]") && lines[1].contains(CHAT_MODELS_ENV), "{lines:?}");
+        assert!(lines[2].contains("not configured"), "{lines:?}");
     }
 
     #[test]

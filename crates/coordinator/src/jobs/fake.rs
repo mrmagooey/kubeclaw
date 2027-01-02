@@ -321,7 +321,7 @@ pub struct FakeJobRunner {
     /// (tool name, grant) of every `run_with_services` call.
     grants: Mutex<Vec<(String, ServiceGrant)>>,
     /// The operator egress profiles this fake resolves tool calls against (default: none).
-    egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
+    egress: crate::egress::EgressProfilesHandle,
     /// What `sandbox_network_ready` answers (default true; S18).
     sandbox_network_ready: std::sync::atomic::AtomicBool,
     /// `sandbox_network_state` answers `Unknown` (a failed check).
@@ -356,6 +356,9 @@ pub struct FakeJobRunner {
     /// (tool name, the Job id the call carried, whether its `egress_workload` row existed when `run` was entered). The second is checked only
     /// when `probe_egress_workloads` gave this fake a pool.
     job_ids: Mutex<Vec<RecordedJobId>>,
+    /// (tool name, the Job name the real runner would create: `k8s::tool_job_name(tool, turn_id, job_id)`, `None` without a job id) of
+    /// every `run`.
+    job_names: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, `timeout_seconds` of the manifest row the call ran with) of every `run`.
     timeouts: Mutex<Vec<(String, i32)>>,
     /// The tool name of every `run` future dropped before it answered (a cancelled call: the real runner deletes the Job then).
@@ -390,6 +393,10 @@ impl FakeJobRunner {
     /// (job id, whether its egress workload row existed at dispatch; `None` unless probing) of every call to `tool_name`, in call order.
     pub fn job_ids_for(&self, tool_name: &str) -> Vec<(Option<uuid::Uuid>, Option<bool>)> {
         self.job_ids.lock().unwrap().iter().filter(|(n, ..)| n == tool_name).map(|(_, j, r)| (*j, *r)).collect()
+    }
+    /// The Job name the real runner would have created for every call to `tool_name`, in call order (`None` for a call with no job id).
+    pub fn job_names_for(&self, tool_name: &str) -> Vec<Option<String>> {
+        self.job_names.lock().unwrap().iter().filter(|(n, _)| n == tool_name).map(|(_, j)| j.clone()).collect()
     }
     /// The `timeout_seconds` of the manifest row of every call to `tool_name`, in call order (the Job's deadline derives from it).
     pub fn timeouts_for(&self, tool_name: &str) -> Vec<i32> {
@@ -668,7 +675,7 @@ impl FakeJobRunner {
             run_errors: HashMap::new(),
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
-            egress: Mutex::new(Default::default()),
+            egress: Default::default(),
             sandbox_network_ready: std::sync::atomic::AtomicBool::new(true),
             network_unknown: std::sync::atomic::AtomicBool::new(false),
             rendezvous: HashMap::new(),
@@ -684,6 +691,7 @@ impl FakeJobRunner {
             policy_list_hook: Mutex::new(None),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
             job_ids: Mutex::new(Vec::new()),
+            job_names: Mutex::new(Vec::new()),
             timeouts: Mutex::new(Vec::new()),
             dropped: Mutex::new(Vec::new()),
             workload_probe: Mutex::new(None),
@@ -743,7 +751,7 @@ impl FakeJobRunner {
 
     /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
     pub fn set_egress_profiles(&self, p: std::sync::Arc<crate::egress::EgressProfiles>) {
-        *self.egress.lock().unwrap() = p;
+        self.egress.install(p);
     }
 
     /// `(tool name, grant)` of every `run_with_services` call (plain `run` calls are not recorded here).
@@ -899,7 +907,7 @@ impl FakeJobRunner {
 #[async_trait]
 impl JobRunner for FakeJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
-        crate::jobs::k8s::egress_gate_of(&self.egress.lock().unwrap(), tool)
+        crate::jobs::k8s::egress_gate_of(&self.egress.snapshot(), tool)
     }
 
     async fn task_policy_ensure(&self, root: uuid::Uuid, set: &crate::jobs::k8s::scope_policy::PolicySet) -> anyhow::Result<()> {
@@ -983,6 +991,7 @@ impl JobRunner for FakeJobRunner {
     async fn warm_start(&self, spec: &WarmPodSpec) -> anyhow::Result<()> {
         crate::jobs::check_sandbox_row(&spec.tool, &ServiceGrant::default())?;
         self.require_sandbox_ready(&spec.tool).await?;
+        crate::jobs::k8s::check_admitted(&self.egress.snapshot(), &spec.tool, spec.egress_admitted.as_ref()).map_err(|r| r.into_error())?;
         let mut w = self.warm.lock().unwrap();
         if w.forbid_start {
             return Err(anyhow::Error::new(kube::Error::Api(kube::core::ErrorResponse {
@@ -1406,12 +1415,18 @@ impl JobRunner for FakeJobRunner {
     ) -> anyhow::Result<JobResult> {
         crate::jobs::check_sandbox_row(tool, &ServiceGrant::default())?;
         self.require_sandbox_ready(tool).await?;
+        // The admission/spawn consistency check of the Kubernetes runner, against this fake's profiles now: nothing is recorded.
+        if let Some(refused) = crate::jobs::k8s::admitted_refusal(&self.egress.snapshot(), tool, inv.egress_admitted.as_ref()) {
+            return Ok(refused);
+        }
         let probe = self.workload_probe.lock().unwrap().clone();
         let registered = match (probe, inv.job_id) {
             (Some(pool), Some(id)) => kubeclaw_store::egress::workload_exists(&pool, id).await.ok(),
             _ => None,
         };
         self.job_ids.lock().unwrap().push((tool.name.clone(), inv.job_id, registered));
+        let job_name = inv.job_id.map(|id| crate::jobs::k8s::tool_job_name(&tool.name, &inv.turn_id, id));
+        self.job_names.lock().unwrap().push((tool.name.clone(), job_name));
         self.timeouts.lock().unwrap().push((tool.name.clone(), tool.timeout_seconds));
         let mut answered = DropRecord { dropped: &self.dropped, tool: &tool.name, answered: false };
         let document = match (&tool.exec, &inv.exec_spec) {
@@ -1508,6 +1523,10 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        // As the Kubernetes runner: a call whose profile changed since admission starts nothing and is not recorded.
+        if let Some(refused) = crate::jobs::k8s::admitted_refusal(&self.egress.snapshot(), &req.tool, req.inv.egress_admitted.as_ref()) {
+            return Ok(StartOutcome::Failed(refused));
+        }
         let probe = self.workload_probe.lock().unwrap().clone();
         let egress_registered = match probe {
             Some(pool) => kubeclaw_store::egress::workload_exists(&pool, req.task.0).await.ok(),
@@ -1658,6 +1677,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -1671,6 +1691,7 @@ mod tests {
             turn_id: "turn-1".to_string(),
             workspace: "/workspace".to_string(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -2244,6 +2265,7 @@ mod tests {
             mounts: vec![VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: "/work".into(), read_only: false, volume_id: Some(id) }],
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
         assert_eq!(f.pods_with_volume(id).await.unwrap(), 1);
@@ -2256,6 +2278,42 @@ mod tests {
         assert_eq!(f.pods_with_volume(id).await.unwrap(), 0);
     }
 
+    /// The fake makes the Kubernetes runner's admission/spawn comparison on all three start paths.
+    #[tokio::test]
+    async fn the_fake_refuses_a_call_admitted_under_another_gate_on_every_start_path() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let t = tool("t");
+        f.set_egress_profiles(std::sync::Arc::new(
+            crate::egress::EgressProfiles::parse(
+                &serde_json::json!({"profiles": [{"name": "scan", "tools": [{"name": "t", "image": t.image}]}]}).to_string(),
+            )
+            .unwrap(),
+        ));
+        let stale = Some(crate::egress::EgressGate::Unbound);
+        let mut inv = invocation("t");
+        inv.egress_admitted = stale.clone();
+        let r = f.run(&t, &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(&r, JobResult::Error { stderr_tail, .. } if stderr_tail.contains("changed while this call was being started")), "{r:?}");
+        assert!(f.received().is_empty());
+        let spec = crate::jobs::WarmPodSpec {
+            pod_name: "kc-warm-x".into(),
+            warm_id: vid(9),
+            tool: t.clone(),
+            lifetime: std::time::Duration::from_secs(60),
+            work: crate::jobs::WorkSource::EmptyDir,
+            mounts: vec![],
+            scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: stale,
+        };
+        let e = f.warm_start(&spec).await.unwrap_err().to_string();
+        assert!(e.contains("changed while this call was being started"), "{e}");
+        assert_eq!(f.warm_starts(), 0);
+        // The current gate passes.
+        inv.egress_admitted = Some(crate::jobs::JobRunner::egress_gate(&f, &t));
+        let r = f.run(&t, &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        assert!(!format!("{r:?}").contains("changed while"), "{r:?}");
+    }
+
     fn running_pod(f: &FakeJobRunner, name: &str) {
         let s = crate::jobs::WarmPodSpec {
             pod_name: name.into(),
@@ -2266,6 +2324,7 @@ mod tests {
             mounts: vec![],
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         f.insert_warm_pod(s, WarmPhase::Running, chrono::Utc::now());
     }

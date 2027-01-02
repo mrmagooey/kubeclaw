@@ -17,7 +17,7 @@ use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, Ll
 use kubeclaw_coordinator::task::agent::RESTART_TEXT;
 use kubeclaw_coordinator::task::agent_pass;
 use kubeclaw_coordinator::task::tools::CancelTaskBuiltin;
-use kubeclaw_coordinator::turn::agent::{run_metrics, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
+use kubeclaw_coordinator::turn::agent::{calls_left_note, run_metrics, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::{run_turn, TurnDeps};
 use kubeclaw_coordinator::FakeCapability;
@@ -514,6 +514,31 @@ async fn a_resumed_run_continues_its_counters_and_iterations() {
     assert!(tokens.0 >= 1000 && tokens.1 >= 500, "finish never writes smaller counters than the row held: {tokens:?}");
     let task = task_of(&w.pool).await;
     assert_eq!(task_state(&w.pool, task).await.0, "completed");
+}
+
+#[tokio::test]
+async fn a_resumed_run_counts_the_note_from_its_stored_iteration() {
+    let _s = SERIAL.lock().await;
+    // Two persisted steps under the profile's 10 (no note), held in the third model call.
+    let w = world(vec![tool_call("t1", "a"), tool_call("t2", "a"), Script::Never], canned(), 2).await;
+    w.ra.wait_requests(3).await;
+    for r in w.ra.requests() {
+        assert!(!r.system.as_deref().unwrap_or_default().contains("are left in this run"), "10 iterations: no note yet");
+    }
+    // The run's snapshot (not the profile row, still 10) says 4: the resumed run keeps that limit and counts from iteration 2.
+    sqlx::query("UPDATE agent_run SET profile_snapshot = jsonb_set(profile_snapshot, '{max_iterations}', '4')").execute(&w.pool).await.unwrap();
+    let (b, rb) = peer(&w, vec![tool_call("t3", "a"), tool_call("t4", "a"), text("FINAL")], canned(), 2);
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+    let reqs = rb.requests();
+    assert_eq!(reqs.len(), 3, "iterations 3 and 4, then the report call");
+    let sys = |i: usize| reqs[i].system.clone().unwrap();
+    assert!(sys(0).ends_with(&calls_left_note(2).unwrap()), "{}", sys(0));
+    assert!(sys(1).ends_with(&calls_left_note(1).unwrap()), "{}", sys(1));
+    assert!(reqs[2].tools.is_empty() && !sys(2).contains("can use tools") && !sys(2).contains("are left in this run"), "{}", sys(2));
+    let end = row(&w.pool).await;
+    assert_eq!((end.status.as_str(), end.iterations), ("max_iterations", 4));
 }
 
 #[tokio::test]

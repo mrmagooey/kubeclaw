@@ -292,6 +292,8 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
         "attachments",
         "tool",
         "arguments",
+        "max_iterations",
+        "bound_task",
     ]
     .iter()
     .find(|f| text.starts_with(**f))
@@ -357,8 +359,8 @@ fn base_view(run: &ApiRun, user: &Value) -> serde_json::Map<String, Value> {
     m
 }
 
-/// An item of the list (pub: the docs test derives the documented keys from it): the view without `task`, `result`, `result_source` and
-/// `pending_approval_id`.
+/// An item of the list (pub: the docs test derives the documented keys from it): the view without `task`, `result`, `result_source`,
+/// `pending_approval_id` and `last_approval`.
 pub fn list_item(run: &ApiRun, user: &Value) -> Value {
     Value::Object(base_view(run, user))
 }
@@ -376,8 +378,14 @@ pub(crate) async fn run_view(
         text,
         source,
         pending,
+        last_approval,
+        job_name: _,
     } = run_result(state, run).await?;
     v.insert("pending_approval_id".into(), json!(pending));
+    v.insert(
+        "last_approval".into(),
+        super::run_view::last_approval_json(last_approval.as_ref()),
+    );
     v.insert("result".into(), json!(text));
     v.insert("result_source".into(), json!(source));
     Ok(Value::Object(v))
@@ -390,6 +398,11 @@ pub(crate) struct RunResult {
     /// `task` or `preview`, with `text`.
     pub source: Option<&'static str>,
     pub pending: Option<Uuid>,
+    /// The run's most recent approval request that is no longer pending (`None` for a run that cannot park).
+    pub last_approval: Option<kubeclaw_store::approval_request::LastApproval>,
+    /// The Job name a direct tool call was registered under at dispatch (`None` for an agent run, before dispatch, and after the
+    /// registration was pruned). The Job itself may not exist (its creation failed, or the runner is not Kubernetes).
+    pub job_name: Option<String>,
 }
 
 async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, AdminError> {
@@ -398,6 +411,22 @@ async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, Admin
         agent_run::pending_approval_id(&state.pool, r.id)
             .await
             .map_err(internal)?
+    } else {
+        None
+    };
+    let last_approval = if r.approval_reachable {
+        kubeclaw_store::approval_request::last_decided_for_runs(&state.pool, &[r.id])
+            .await
+            .map_err(internal)?
+            .remove(&r.id)
+    } else {
+        None
+    };
+    let job_name = if super::run_view::kind(r) == "tool_call" {
+        kubeclaw_store::egress::job_of_run(&state.pool, r.id, r.principal)
+            .await
+            .map_err(internal)?
+            .map(|(job, tool, turn)| crate::jobs::k8s::tool_job_name(&tool, &turn, job))
     } else {
         None
     };
@@ -418,6 +447,8 @@ async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, Admin
         text,
         source,
         pending,
+        last_approval,
+        job_name,
     })
 }
 
@@ -427,6 +458,7 @@ pub fn fresh_view(run: &ApiRun, user: &Value) -> Value {
     let mut v = base_view(run, user);
     v.insert("task".into(), json!(run.row.task_text));
     v.insert("pending_approval_id".into(), Value::Null);
+    v.insert("last_approval".into(), Value::Null);
     v.insert("result".into(), Value::Null);
     v.insert("result_source".into(), Value::Null);
     Value::Object(v)
@@ -540,6 +572,9 @@ pub(crate) fn refusal_error(refusal: &ApiRefusal) -> AdminError {
             "request_in_progress",
             crate::turn::agent::api::START_IN_PROGRESS_TEXT,
         ),
+        ApiRefusal::MaxIterationsAbove => {
+            AdminError::bad_request(refusal.code(), refusal.text()).with_field("max_iterations")
+        }
         other => {
             let e = AdminError::new(
                 StatusCode::from_u16(other.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -552,6 +587,8 @@ pub(crate) fn refusal_error(refusal: &ApiRefusal) -> AdminError {
                     Some(secs) => e.with_retry_after(secs),
                     None => e,
                 },
+                // The bound task of a task-bound direct tool call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D4).
+                ApiRefusal::BoundTaskNotFound => e.with_field("bound_task"),
                 _ => e,
             }
         }
@@ -899,6 +936,18 @@ pub(crate) const START_ERRORS: &[&str] = &[
     "invalid_attachments",
 ];
 
+/// The run start's codes: [`START_ERRORS`] and `invalid_max_iterations` (a direct tool call takes no `max_iterations`).
+const RUN_START_ERRORS: [&str; START_ERRORS.len() + 1] = {
+    let mut all = [""; START_ERRORS.len() + 1];
+    let mut i = 0;
+    while i < START_ERRORS.len() {
+        all[i] = START_ERRORS[i];
+        i += 1;
+    }
+    all[START_ERRORS.len()] = "invalid_max_iterations";
+    all
+};
+
 /// The `Idempotency-Key` header of a start.
 pub(crate) fn idempotency_header() -> (&'static str, serde_json::Value, &'static str) {
     ("Idempotency-Key", super::openapi::schema::string(), "1 to 128 visible ASCII characters: a repeat of the same start answers the existing run (200).")
@@ -911,7 +960,14 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     let key = idempotency_header();
     let start = obj_opt(
         vec![("profile", string()), ("task", string())],
-        vec![("deadline_secs", integer()), ("approvals", boolean())],
+        vec![
+            ("deadline_secs", integer()),
+            ("approvals", boolean()),
+            (
+                "max_iterations",
+                int_range(1, i64::from(crate::turn::control::MAX_AGENT_MAX_ITERATIONS)),
+            ),
+        ],
     );
     vec![
         doc(
@@ -924,7 +980,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         .body(start)
         .ok(202, r("AgentRun"))
         .ok(200, r("AgentRun"))
-        .errors(START_ERRORS),
+        .errors(&RUN_START_ERRORS),
         doc(
             "GET",
             "/v1/agent-runs",
@@ -1044,10 +1100,44 @@ mod tests {
             field_of("unexpected argument `colour`").as_deref(),
             Some("colour")
         );
+        assert_eq!(
+            field_of("max_iterations must be an integer from 1 to 100").as_deref(),
+            Some("max_iterations")
+        );
         // `arguments` is a field of the tool-call body; the runs API refuses a non-object body before this text is produced.
         assert_eq!(
             field_of("arguments must be an object").as_deref(),
             Some("arguments")
+        );
+        assert_eq!(
+            field_of(crate::turn::agent::BOUND_TASK_RULE).as_deref(),
+            Some("bound_task")
+        );
+    }
+
+    /// docs/specs/2027-01-01-v2-task-bound-tool-calls.md D4: a malformed `bound_task` is `invalid_bound_task`, an unknown member inside
+    /// it is `unknown_field` naming the member, and the 404 of a task that is not running names the field.
+    #[test]
+    fn bound_task_errors_name_the_field() {
+        let e = invalid_request(crate::turn::agent::BOUND_TASK_RULE);
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("invalid_bound_task", Some("bound_task"))
+        );
+        let e = invalid_request("unknown field bound_task.x");
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("unknown_field", Some("bound_task.x"))
+        );
+        let e = refusal_error(&ApiRefusal::BoundTaskNotFound);
+        assert_eq!(
+            (e.status.as_u16(), e.code.as_str(), e.field.as_deref()),
+            (404, "not_found", Some("bound_task"))
+        );
+        let e = refusal_error(&ApiRefusal::TaskNotPermitted);
+        assert_eq!(
+            (e.status.as_u16(), e.code.as_str(), e.field.as_deref()),
+            (403, "task_not_permitted", None)
         );
     }
 

@@ -231,6 +231,26 @@ pub enum JobLiveness {
     Unknown,
 }
 
+/// The newest tool Job registered for agent run `run` of `principal` (the principal bounds the read through its index): `(job_id,
+/// tool, turn_id)`, from which the Job's name is derived. A row is written before the Job is created, so it names the Job the call
+/// was registered under even when the runner never created it. `None` before the first registration, for a call refused before
+/// dispatch, and once retention or an erase removed the row.
+pub async fn job_of_run(
+    pool: &PgPool,
+    run: Uuid,
+    principal: Uuid,
+) -> anyhow::Result<Option<(Uuid, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT job_id, tool, turn_id FROM egress_workload \
+          WHERE principal = $2 AND agent_run_id = $1 AND tool IS NOT NULL AND turn_id IS NOT NULL \
+          ORDER BY created_at DESC, job_id DESC LIMIT 1",
+    )
+    .bind(run)
+    .bind(principal)
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// The liveness of a Job id. A stored address that does not parse is an error, never a silent `None`.
 pub async fn job_liveness(pool: &PgPool, job_id: Uuid) -> anyhow::Result<JobLiveness> {
     let row: Option<(bool, Option<String>)> = sqlx::query_as(
@@ -657,6 +677,34 @@ pub async fn erase_principal(conn: &mut PgConnection, user: Uuid) -> Result<u64,
         .await?
         .rows_affected();
     Ok(events + workloads)
+}
+
+/// Deletes the `egress_event` and `egress_workload` rows of every direct tool call bound to one of `subject`'s tasks
+/// (`agent_run.subject_principal`, docs/specs/2027-01-01-v2-task-bound-tool-calls.md), which [`erase_principal`] does not reach: they
+/// carry the key user as their principal. Under the same ingest write lock, so an ingest cannot attribute a row in between.
+///
+/// Inside a principal erase this runs BEFORE the run rows are deleted (it finds the rows through them), so the erase transaction takes
+/// `lock_timeout` 10 s and the ingest lock earlier than [`erase_principal`] alone did: ingest waits for the rest of the erase. The lock is
+/// an advisory lock no erase step takes in another order, and a timeout is retried like a deadlock (SQLSTATE 55P03).
+pub async fn erase_runs_of_subject(
+    conn: &mut PgConnection,
+    subject: Uuid,
+) -> Result<u64, sqlx::Error> {
+    sqlx::query("SET LOCAL lock_timeout = '10s'")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK_KEY)
+        .execute(&mut *conn)
+        .await?;
+    let mut removed = 0;
+    for sql in [
+        "DELETE FROM egress_event WHERE agent_run_id IN (SELECT id FROM agent_run WHERE subject_principal = $1)",
+        "DELETE FROM egress_workload WHERE agent_run_id IN (SELECT id FROM agent_run WHERE subject_principal = $1)",
+    ] {
+        removed += sqlx::query(sql).bind(subject).execute(&mut *conn).await?.rows_affected();
+    }
+    Ok(removed)
 }
 
 async fn workload_attr(conn: &mut PgConnection, job_id: Uuid) -> anyhow::Result<Option<Attr>> {

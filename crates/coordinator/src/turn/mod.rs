@@ -1947,6 +1947,17 @@ enum AdmitStop {
     Parked,
 }
 
+/// What admission decided that dispatch holds the call to.
+#[derive(Debug, Clone, Default)]
+struct AdmittedFacts {
+    /// The warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
+    /// the gate saw). Dispatch fails closed unless it claims exactly that row.
+    sandbox_pre: Option<uuid::Uuid>,
+    /// The egress gate a registry tool or a `network: profile` sandbox was admitted under (its approval was decided on it); the
+    /// runner refuses the call when its own resolution at spawn differs (`ToolInvocation::egress_admitted`). `None` = no comparison.
+    egress: Option<crate::egress::EgressGate>,
+}
+
 /// What `admit_tool_call` hands to dispatch: the tool, the arguments to dispatch with (the model's, or the one guard's rewrite of
 /// them) and the guard that rewrote them, if any.
 struct Admitted<'a> {
@@ -1955,9 +1966,8 @@ struct Admitted<'a> {
     rewritten_by: Option<String>,
     /// Set for a `run_agent` / `start_agent` call: what the agent arm admitted (`agent::admit`).
     agent: Option<agent::AgentAdmission>,
-    /// The warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
-    /// the gate saw). Dispatch fails closed unless it claims exactly that row.
-    sandbox_pre: Option<uuid::Uuid>,
+    /// The warm row pre-approval and the egress gate admission decided on.
+    facts: AdmittedFacts,
     /// The call's target scope, read once at admission (docs/specs/2026-12-24-v2-task-target-scope.md); every mint of the call
     /// carries it.
     scope: kubeclaw_broker::ScopeClaim,
@@ -2069,25 +2079,31 @@ fn scoped_profile_refusal(ctx: &TurnContext, name: &str, text: &str, reason: cra
     AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(text), failure::FailureCode::NotPermitted, None))
 }
 
-/// P9 for a registry tool: whether its bound profile requires approval. A scoped call to a tool that has a profile (bound, or bound to
-/// another image) is refused `profile_pod` first while the task network policies are off (TS28: the pod's egress is the operator's, not
-/// the task's; with them on the runner confines the pod); an image mismatch fails closed.
+/// P9 for a registry tool: the gate its call is admitted under (a bound profile may require approval). A tool that declares
+/// `network: "profile"` with no binding is refused first (there is no profile pod to confine; the missing binding is the reason). A
+/// scoped call to a tool that has a profile (bound, or bound to another image) is refused `profile_pod` next while the task network
+/// policies are off (TS28: the pod's egress is the operator's, not the task's; with them on the runner confines the pod); an image
+/// mismatch fails closed.
 fn registry_egress_gate(
     deps: &TurnDeps,
     ctx: &TurnContext,
     name: &str,
     manifest: &crate::jobs::ToolManifestRow,
     scope: &kubeclaw_broker::ScopeClaim,
-) -> Result<bool, AdmitStop> {
+) -> Result<crate::egress::EgressGate, AdmitStop> {
     let gate = deps.jobs.egress_gate(manifest);
+    if gate == crate::egress::EgressGate::Missing {
+        tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, "a tool that declares network: profile has no egress profile binding: tool call refused");
+        let text = crate::egress::unbound_message(name);
+        return Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), failure::FailureCode::ToolUnavailable, None)));
+    }
     if scope::is_scoped(scope) && !matches!(gate, crate::egress::EgressGate::Unbound) {
         if let Some((text, reason)) = scope::profile_pod_refusal(deps, false) {
             return Err(scoped_profile_refusal(ctx, name, text, reason));
         }
     }
     match gate {
-        crate::egress::EgressGate::Unbound => Ok(false),
-        crate::egress::EgressGate::Bound { requires_approval, .. } => Ok(requires_approval),
+        crate::egress::EgressGate::Unbound | crate::egress::EgressGate::Bound { .. } | crate::egress::EgressGate::Missing => Ok(gate),
         crate::egress::EgressGate::ImageMismatch { profile } => {
             tracing::warn!(turn_id = %ctx.turn_id.0, tool = %name, profile = %profile, "egress profile image mismatch: tool call refused");
             Err(AdmitStop::Refused((
@@ -2098,6 +2114,55 @@ fn registry_egress_gate(
             )))
         }
     }
+}
+
+/// The refusal of a call whose name is not in the turn's visible list. A real `kubeclaw/` built-in the turn did not offer says why
+/// (`<tool> is not offered on this turn: <reason>`), from the deployment switch and the turn's kind only (no policy call, no store
+/// read, never a sandbox, profile or grant name); any other name stays `unknown tool <name>`. Same kind and failure code either way.
+fn not_offered_refusal(deps: &TurnDeps, ctx: &TurnContext, name: &str) -> PreDispatchRefusal {
+    let in_run = ctx.agent_run().is_some();
+    let reason = if name == sandbox::SANDBOX_EXEC_TOOL {
+        Some(if !deps.turn_control.sandbox_exec() {
+            sandbox::SANDBOX_SWITCHED_OFF
+        } else if !in_run && !agent::user_present(ctx) {
+            sandbox::SANDBOX_NO_USER
+        } else if in_run {
+            sandbox::SANDBOX_NOT_IN_RUN
+        } else {
+            sandbox::SANDBOX_NONE_AVAILABLE
+        })
+    } else if name == agent::RUN_AGENT_TOOL || name == agent::START_AGENT_TOOL {
+        Some(if in_run && name == agent::START_AGENT_TOOL {
+            tools::AGENT_NO_BACKGROUND_IN_RUN
+        } else if in_run && !matches!(ctx.kind, TurnKind::AgentRun { nest: true, .. }) {
+            tools::AGENT_NO_NESTING
+        } else {
+            tools::AGENT_NONE_AVAILABLE
+        })
+    } else {
+        deps.builtins.iter().find(|b| b.name() == name).map(|b| {
+            if !b.offered_in(ctx) {
+                tools::BUILTIN_NOT_IN_KIND
+            } else if in_run {
+                tools::BUILTIN_NOT_IN_RUNS
+            } else {
+                tools::BUILTIN_NOT_PERMITTED
+            }
+        })
+    };
+    let text = match reason {
+        Some(reason) => {
+            tracing::debug!(tool = name, reason, "a built-in the model named was not offered");
+            format!("{name} is not offered on this turn: {reason}")
+        }
+        None => format!("unknown tool {name}"),
+    };
+    (
+        metrics::RefusalKind::Platform,
+        serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true}),
+        failure::FailureCode::InvalidCall,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2132,17 +2197,8 @@ async fn admit_tool_call_steps<'a>(
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
-        // Reachable only if the model hallucinates a name it was never
-        // shown -- step 6 never put it in `visible` in the first place.
-        return Ok(Err(AdmitStop::Refused((
-            metrics::RefusalKind::Platform,
-            serde_json::json!({
-                "content": [{"type": "text", "text": format!("unknown tool {name}")}],
-                "isError": true,
-            }),
-            failure::FailureCode::InvalidCall,
-            None,
-        ))));
+        // Reachable only if the model names a tool it was never shown: step 6 never put it in `visible` in the first place.
+        return Ok(Err(AdmitStop::Refused(not_offered_refusal(deps, ctx, name))));
     };
 
     // Step 9: re-authorize. Grants can change mid-conversation; step 6
@@ -2309,13 +2365,13 @@ async fn admit_tool_call_steps<'a>(
     // A sandbox call is resolved on the FINAL arguments, against the entry of the listing that was authorized, before any
     // egress decision, approval or Job. The gate sees the snapshot narrowed to this call's sandbox.
     let mut sandbox_gate: Option<(ToolSource, bool)> = None;
-    let mut sandbox_pre: Option<uuid::Uuid> = None;
+    let mut facts = AdmittedFacts::default();
     if let ToolSource::Sandbox(snapshot) = &tool.source {
         match admit_sandbox(deps, ctx, snapshot, &arguments, &scope).await {
-            Ok((canon, narrowed, requires, pre)) => {
+            Ok(SandboxAdmission { canon, narrowed, requires, pre, egress }) => {
                 exec_gate_canon_sandbox = Some(canon);
                 sandbox_gate = Some((narrowed, requires));
-                sandbox_pre = pre;
+                facts = AdmittedFacts { sandbox_pre: pre, egress };
             }
             Err(stop) => return Ok(Err(stop)),
         }
@@ -2346,16 +2402,16 @@ async fn admit_tool_call_steps<'a>(
     // P9 (docs/specs/2026-10-26-v2-egress-profiles.md): resolve the operator's egress profile BEFORE the approval check
     // (and so before a background task can be queued). A bound name whose registered image differs fails closed here:
     // no prompt, no task, no Job.
-    let mut profile_requires_approval = false;
     if let ToolSource::Registry(manifest) = &tool.source {
         match registry_egress_gate(deps, ctx, name, manifest, &scope) {
-            Ok(requires) => profile_requires_approval = requires,
+            Ok(gate) => facts.egress = Some(gate),
             Err(stop) => return Ok(Err(stop)),
         }
     }
-    if let Some((_, requires)) = &sandbox_gate {
-        profile_requires_approval = *requires;
-    }
+    let profile_requires_approval = match &sandbox_gate {
+        Some((_, requires)) => *requires,
+        None => matches!(facts.egress, Some(crate::egress::EgressGate::Bound { requires_approval: true, .. })),
+    };
     let gate_source = sandbox_gate.as_ref().map_or(&tool.source, |(narrowed, _)| narrowed);
     let statically_gated = approval::gated_with(gate_source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
@@ -2376,7 +2432,7 @@ async fn admit_tool_call_steps<'a>(
             GateOutcome::Parked => return Ok(Err(AdmitStop::Parked)),
         }
     }
-    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre, scope }))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), facts, scope }))
 }
 
 /// `kubeclaw/link_device` is refused outright outside a direct inbound turn, before any approval could be raised for it; `None` for
@@ -2399,6 +2455,20 @@ fn approval_refusal_text<'t>(source: &ToolSource, text: &'t str) -> &'t str {
     }
 }
 
+/// What `admit_sandbox` decided.
+struct SandboxAdmission {
+    /// The canonical string for the approval gate.
+    canon: String,
+    /// The snapshot narrowed to this call's sandbox.
+    narrowed: ToolSource,
+    /// Whether a bound egress profile requires approval.
+    requires: bool,
+    /// The warm row that pre-approved this call's command.
+    pre: Option<uuid::Uuid>,
+    /// The egress gate of a `network: profile` sandbox (always `Bound`); `None` for the other networks.
+    egress: Option<crate::egress::EgressGate>,
+}
+
 /// S4, S8, S9, S18 for a sandbox call on its FINAL arguments: resolves the argv against the listing's entry, checks the network policy and
 /// the egress binding, and returns the canonical string for the approval gate, the snapshot narrowed to this call's sandbox and whether a
 /// bound egress profile requires approval. `Err` is the refusal; nothing has been approved or started.
@@ -2408,7 +2478,7 @@ async fn admit_sandbox(
     snapshot: &sandbox::SandboxSnapshot,
     arguments: &serde_json::Value,
     scope: &kubeclaw_broker::ScopeClaim,
-) -> Result<(String, ToolSource, bool, Option<uuid::Uuid>), AdmitStop> {
+) -> Result<SandboxAdmission, AdmitStop> {
     let refused =
         |kind, text: &str, code| AdmitStop::Refused((kind, error_result(text), code, None));
     let Some(entry) = sandbox::named(arguments).and_then(|n| snapshot.entries.get(n)) else {
@@ -2430,12 +2500,17 @@ async fn admit_sandbox(
     }
     // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
     let mut profile_requires = entry.profile_requires_approval;
+    let mut egress = None;
     if entry.network == crate::jobs::SandboxNetwork::Profile {
         let row = entry.job_row(&prepared.argv[0], sandbox::job_timeout_seconds(&prepared));
         let key = format!("sandbox:{}", entry.name);
         match deps.jobs.egress_gate(&row) {
-            crate::egress::EgressGate::Bound { requires_approval, .. } => profile_requires |= requires_approval,
-            crate::egress::EgressGate::Unbound => {
+            gate @ crate::egress::EgressGate::Bound { .. } => {
+                profile_requires |= matches!(gate, crate::egress::EgressGate::Bound { requires_approval: true, .. });
+                egress = Some(gate);
+            }
+            // `Missing` is what an unbound profile sandbox reads; `Unbound` cannot occur for one but stays refused.
+            crate::egress::EgressGate::Missing | crate::egress::EgressGate::Unbound => {
                 let text = format!("sandbox {} has network: profile but no egress profile binds {key}", entry.name);
                 return Err(refused(metrics::RefusalKind::Platform, &text, failure::FailureCode::ToolUnavailable));
             }
@@ -2454,7 +2529,7 @@ async fn admit_sandbox(
     if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() && sandbox::task_refusal_for(entry, ctx).is_none() {
         let scope_task = entry.task_scoped().then(|| ctx.scope_task()).flatten();
         match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0, scope_task).await {
-            Ok(Some(row)) if row.fingerprint == scope::warm_fingerprint(entry.fingerprint(), scope, entry.network == crate::jobs::SandboxNetwork::Profile) && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
+            Ok(Some(row)) if row.fingerprint == scope::warm_fingerprint(entry.fingerprint(), scope, egress.as_ref().map(warm::profile_posture)) && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
                 pre = Some(row.id);
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {
                     e.preapproved_row = Some(row.id);
@@ -2465,7 +2540,7 @@ async fn admit_sandbox(
             Err(e) => tracing::warn!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, error = ?e, "reading the warm sandbox's approved commands failed: the call is gated"),
         }
     }
-    Ok((sandbox::canonical(entry, &prepared), ToolSource::Sandbox(narrowed), profile_requires, pre))
+    Ok(SandboxAdmission { canon: sandbox::canonical(entry, &prepared), narrowed: ToolSource::Sandbox(narrowed), requires: profile_requires, pre, egress })
 }
 
 /// The `_meta` key the executor writes its run facts under (E11).
@@ -2610,7 +2685,7 @@ async fn dispatch_sandbox(
     ctx: &TurnContext,
     snapshot: &sandbox::SandboxSnapshot,
     arguments: serde_json::Value,
-    pre: Option<uuid::Uuid>,
+    facts: AdmittedFacts,
     tool_use_id: &str,
     scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
@@ -2646,7 +2721,7 @@ async fn dispatch_sandbox(
         if !entry.volumes.is_empty() && !entry.task_scoped() {
             return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
         }
-        return warm::dispatch(deps, ctx, entry, &prepared, pre, scope).await;
+        return warm::dispatch(deps, ctx, entry, &prepared, facts.sandbox_pre, facts.egress.as_ref(), scope).await;
     }
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
     let mut grant = crate::jobs::ServiceGrant::default();
@@ -2686,6 +2761,7 @@ async fn dispatch_sandbox(
         turn_id: ctx.turn_id.0.clone(),
         workspace: format!("/workspace/{}", ctx.turn_id.0),
         scope: scope.clone(),
+        egress_admitted: facts.egress,
     };
     // V4-V7: the sandbox's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
     // barrier when this call ends, however it ends. A `/work` volume replaces the emptyDir through its mount.
@@ -2746,7 +2822,7 @@ async fn dispatch_tool_call(
     window: u32,
     model: &str,
     rich: &mut rich::TurnRichState,
-    sandbox_pre: Option<uuid::Uuid>,
+    facts: AdmittedFacts,
     bounds: CallBounds,
     scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
@@ -2787,7 +2863,7 @@ async fn dispatch_tool_call(
             }
         }
         ToolSource::Registry(_) | ToolSource::Capability { .. } | ToolSource::Sandbox(_) => {
-            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre, bounds, scope).await
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, facts, bounds, scope).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here.
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
@@ -2963,14 +3039,14 @@ async fn dispatch_external_tool_call(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     window: u32,
-    sandbox_pre: Option<uuid::Uuid>,
+    facts: AdmittedFacts,
     bounds: CallBounds,
     scope: &kubeclaw_broker::ScopeClaim,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
-        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id, scope).await,
+        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, facts, tool_use_id, scope).await,
         ToolSource::Registry(manifest) => {
             // A background run runs a tool that declares `background` in-line: the foreground path below, with a clone whose timeout is
             // the in-line one (docs/specs/2026-12-24-v2-long-running-tools.md LT21, LT22). Every refusal comes before any Job or lease.
@@ -2979,9 +3055,8 @@ async fn dispatch_external_tool_call(
                 Err(refused) => return Ok(refused),
             };
             let manifest = inline_row.as_ref().unwrap_or(manifest);
-            // D0 (spec §5): refuse BEFORE any Job is created. Every declared
-            // credential is checked (so every decision is audited); any deny
-            // fails only this tool call with an isError naming the ids.
+            // D0 (spec §5): refuse BEFORE any Job is created. Every declared credential is checked (so every decision is audited); any
+            // deny fails only this tool call with an isError naming the ids.
             let mut denied_credentials: Vec<&str> = Vec::new();
             for credential_id in required::declared_credentials(&manifest.credentials) {
                 if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
@@ -3058,6 +3133,7 @@ async fn dispatch_external_tool_call(
                 turn_id: ctx.turn_id.0.clone(),
                 workspace: format!("/workspace/{}", ctx.turn_id.0),
                 scope: scope.clone(),
+                egress_admitted: facts.egress.clone(),
             };
             // G5c: a tool that declares `background` NEVER runs inside the turn. Every gate above already ran (tool_invocation
             // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
@@ -3432,7 +3508,7 @@ async fn execute_call<'a>(
     prepared: Prepared<'a>,
     dispatched: &std::sync::atomic::AtomicBool,
 ) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre, scope| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, facts, scope| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -3449,7 +3525,7 @@ async fn execute_call<'a>(
             env.window,
             env.model,
             rich,
-            sandbox_pre,
+            facts,
             CallBounds::of(&env),
             &scope,
         )
@@ -3478,7 +3554,7 @@ fn agent_arm<'a>(
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre, scope| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, facts, scope| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -3493,7 +3569,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             env.owned_blobs,
             env.resolved,
             env.window,
-            sandbox_pre,
+            facts,
             CallBounds::of(&env),
             &scope,
         )
@@ -3511,12 +3587,12 @@ async fn execute_with<'a, F, Fut>(
     dispatch: F,
 ) -> CallDone
 where
-    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>, Option<uuid::Uuid>, kubeclaw_broker::ScopeClaim) -> Fut,
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>, AdmittedFacts, kubeclaw_broker::ScopeClaim) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
-            let Admitted { tool, arguments, rewritten_by, agent, sandbox_pre, scope } = admitted;
+            let Admitted { tool, arguments, rewritten_by, agent, facts, scope } = admitted;
             // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
             // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
             // `started` was taken at admission, so `duration_ms` includes the wait for an inner permit.
@@ -3542,7 +3618,7 @@ where
                 let visible_name = failure::sanitize_tool_name(call.name);
                 activity.started(env.deps, env.ctx, env.call_base, call.idx, &visible_name, &arguments).await;
             }
-            let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre, scope).await;
+            let dispatch_result = dispatch(tool, arguments, call, agent, facts, scope).await;
             finish_call(
                 env,
                 call,
@@ -3761,6 +3837,8 @@ async fn post_call(
     // The typed `tool` is the empty string unless the name is in this turn's visible list (a model-invented name is model text).
     let typed_tool = if matches!(done.record.source, metrics::ToolSourceLabel::Unknown) { "" } else { call.name };
     env.trail.metrics().record_tool(reported_name.clone(), done.record.source, done.record.outcome, done.duration_ms);
+    let capability = metrics::capability_of(env.visible, call.name);
+    metrics::observe_tool_call(done.record.source, capability, done.record.outcome, done.duration_ms as f64 / 1000.0);
     if let Some(code) = done.failure {
         env.trail.record_failure(typed_tool, code);
     }
@@ -3843,6 +3921,8 @@ async fn tag_egress(env: &CallEnv<'_>, done: &Executed, text: &mut String) -> Op
 fn record_failed_call(env: CallEnv<'_>, name: &str, duration_ms: u64) {
     let (reported_name, tool_source) = metrics::tool_identity(env.visible, name);
     env.trail.metrics().record_tool(reported_name, tool_source, metrics::ToolOutcomeLabel::Error, duration_ms);
+    let capability = metrics::capability_of(env.visible, name);
+    metrics::observe_tool_call(tool_source, capability, metrics::ToolOutcomeLabel::Error, duration_ms as f64 / 1000.0);
 }
 
 /// Takes one finished call through the post phase, or turns its failure into `(index, error)` for `end_batch_on_failure`.
@@ -7048,6 +7128,7 @@ pub(crate) mod claims_site_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         })
     }
 
@@ -7200,7 +7281,7 @@ pub(crate) mod claims_site_tests {
         assert!(entry.task_scoped());
         let snapshot = sandbox::SandboxSnapshot { entries: [(entry.name.clone(), entry)].into() };
         let args = serde_json::json!({"sandbox": "box_task_unit", "argv": ["/bin/echo", "hi"]});
-        let out = dispatch_sandbox(&d, &ctx, &snapshot, args, None, "tu1", &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap();
+        let out = dispatch_sandbox(&d, &ctx, &snapshot, args, AdmittedFacts::default(), "tu1", &kubeclaw_broker::ScopeClaim::Unscoped).await.unwrap();
         assert_eq!(out.failure, Some(failure::FailureCode::ToolUnavailable));
         assert_eq!(out.result["isError"], true);
         assert_eq!(out.result["content"][0]["text"], "available only in background runs");
@@ -7611,6 +7692,7 @@ pub(crate) mod claims_site_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 

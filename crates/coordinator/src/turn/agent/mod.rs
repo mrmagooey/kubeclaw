@@ -18,7 +18,7 @@ pub mod capability_bg;
 
 pub(crate) use run::{RESULT_HEADER_PREFIX, RESULT_HEADER_SUFFIX};
 pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, inner_context_rooted, result_block, result_block_with, run, run_with, Background, ParkedOutcome, ResumeParked, SharedCounts};
-pub use run::{set_summary_timeout_for_test, ParkOutcome, MAX_RUN_APPROVALS, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
+pub use run::{calls_left_note, set_summary_timeout_for_test, ParkOutcome, CALLS_LEFT_NOTE_FROM, MAX_RUN_APPROVALS, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 
 use super::tools::{authorize_agent, authorize_agent_via, authorize_tool, authorize_tool_via, AgentToolMode, ToolSource, VisibleTool};
 use super::live::SlotResult;
@@ -29,6 +29,7 @@ use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::agent_profile::{self, AgentProfile};
 use kubeclaw_store::agent_run::{self, NewRun, RunAttachment, RunCounts, RunStatus, StartedBy};
 use kubeclaw_store::attachment_handle::{self, ResolveError};
+use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -325,7 +326,8 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
             let egress_ok = match super::schedule::egress_gate_of(jobs, t) {
                 EgressGate::Unbound => true,
                 EgressGate::Bound { requires_approval, .. } => approval_reachable || !requires_approval,
-                EgressGate::ImageMismatch { .. } => false,
+                // Both are operator faults that refuse every call: a run never spends an iteration on one.
+                EgressGate::ImageMismatch { .. } | EgressGate::Missing => false,
             };
             if !egress_ok {
                 return false;
@@ -571,6 +573,34 @@ pub struct RunBody {
     pub deadline_seconds: Option<u64>,
     /// The engagement's targets, canonical (docs/specs/2026-12-24-v2-task-target-scope.md); only a background start may carry it.
     pub target_scope: Option<kubeclaw_broker::TargetScope>,
+    /// Lowers the profile's model-call limit for this run; only a background start may carry it.
+    pub max_iterations: Option<u32>,
+}
+
+/// The prefix of the text [`validate_run_body`] returns for a `max_iterations` that is not an integer in range: the gateway answers it
+/// as `invalid_max_iterations` with the text after the prefix kept.
+pub const MAX_ITERATIONS_INVALID_PREFIX: &str = "invalid_max_iterations: ";
+/// The fixed refusal text of a start whose `max_iterations` is above the profile's effective limit (the limit itself is not revealed).
+pub const MAX_ITERATIONS_ABOVE_PROFILE: &str = "max_iterations is above this profile's limit";
+
+/// A start's `max_iterations`: a JSON integer in `1..=MAX_AGENT_MAX_ITERATIONS`.
+fn parse_max_iterations(v: &Value) -> Result<u32, String> {
+    let max = crate::turn::control::MAX_AGENT_MAX_ITERATIONS;
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=max).contains(n))
+        .ok_or_else(|| format!("max_iterations must be an integer from 1 to {max}"))
+}
+
+/// The body's `max_iterations` member, removed from `rest` so the shared argument parse never sees it.
+fn take_max_iterations(rest: &mut serde_json::Map<String, Value>, background: bool) -> Result<Option<u32>, String> {
+    let Some(raw) = rest.remove("max_iterations") else {
+        return Ok(None);
+    };
+    if !background {
+        return Err("max_iterations needs background: true".to_string());
+    }
+    parse_max_iterations(&raw).map(Some).map_err(|e| format!("{MAX_ITERATIONS_INVALID_PREFIX}{e}"))
 }
 
 /// The prefix of the text [`validate_run_body`] returns for a `target_scope` that does not validate: the gateway answers it as
@@ -612,6 +642,7 @@ pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
     let mut rest = map.clone();
     rest.remove("background");
     let target_scope = take_target_scope(&mut rest, background)?;
+    let max_iterations = take_max_iterations(&mut rest, background)?;
     let mode = if background { AgentToolMode::Background } else { AgentToolMode::Foreground };
     let args = parse_args(mode, &Value::Object(rest)).map_err(|(_, result, _, _)| {
         result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()
@@ -626,6 +657,7 @@ pub fn validate_run_body(arguments: &Value) -> Result<RunBody, String> {
         background,
         deadline_seconds: args.deadline_seconds,
         target_scope,
+        max_iterations,
     })
 }
 
@@ -639,6 +671,39 @@ pub struct ApiStart {
     /// `Some(tool)` = a direct tool call (`POST /v1/tool-calls`, docs/specs/2026-12-05-v2-tool-call-api.md): `profile` is the reserved
     /// [`TOOL_CALL_PROFILE`] and `task` is `llm::direct::direct_task(tool, arguments)`. `None` = a model run.
     pub tool_call: Option<String>,
+    /// Lowers the profile's model-call limit for this run (`POST /v1/agent-runs` only; a direct tool call never has it).
+    pub max_iterations: Option<u32>,
+    /// `Some` = a direct tool call bound to a running capability task (docs/specs/2027-01-01-v2-task-bound-tool-calls.md); only
+    /// `POST /v1/tool-calls` accepts it. `None` = unbound (every model run).
+    pub bound_task: Option<BoundTaskRef>,
+}
+
+/// The `bound_task` member of `POST /v1/tool-calls`: the capability and the task's external id (unique per capability).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTaskRef {
+    pub capability: String,
+    pub external_id: String,
+}
+
+/// The rule of a `bound_task` member: every refusal text starts with `bound_task` (so the route names the field) and never echoes a value.
+pub const BOUND_TASK_RULE: &str = "bound_task must be an object with a capability name and an external_id (1 to 128 of A-Z a-z 0-9 . _ : -, starting with a letter or digit)";
+
+/// Validates the `bound_task` member of a direct tool call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D1).
+fn parse_bound_task(value: &Value) -> Result<BoundTaskRef, String> {
+    let Some(map) = value.as_object() else {
+        return Err(BOUND_TASK_RULE.to_string());
+    };
+    if let Some(unknown) = map.keys().find(|k| !["capability", "external_id"].contains(&k.as_str())) {
+        return Err(format!("unknown field bound_task.{unknown}"));
+    }
+    match (map.get("capability"), map.get("external_id")) {
+        (Some(Value::String(capability)), Some(Value::String(external_id)))
+            if crate::agent_names::valid_capability_name(capability) && kubeclaw_store::task::valid_external_id(external_id) =>
+        {
+            Ok(BoundTaskRef { capability: capability.clone(), external_id: external_id.clone() })
+        }
+        _ => Err(BOUND_TASK_RULE.to_string()),
+    }
 }
 
 /// The reserved profile of a direct tool call. No operator profile may carry the name and no model run may name it.
@@ -673,9 +738,10 @@ pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
     let Some(map) = body.as_object() else {
         return Err("the request body must be a JSON object".to_string());
     };
-    if let Some(unknown) = map.keys().find(|k| !["tool", "arguments", "deadline_secs", "approvals"].contains(&k.as_str())) {
+    if let Some(unknown) = map.keys().find(|k| !["tool", "arguments", "deadline_secs", "approvals", "bound_task"].contains(&k.as_str())) {
         return Err(format!("unknown field {unknown}"));
     }
+    let bound_task = map.get("bound_task").map(parse_bound_task).transpose()?;
     let tool = match map.get("tool") {
         Some(Value::String(t)) if !t.is_empty() && t.chars().count() <= 128 && !t.chars().any(char::is_control) => t.clone(),
         _ => return Err("tool must be a string of 1 to 128 characters".to_string()),
@@ -699,6 +765,7 @@ pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
         }
     })?;
     start.tool_call = Some(tool);
+    start.bound_task = bound_task;
     Ok(start)
 }
 
@@ -721,13 +788,14 @@ pub fn validate_api_start(body: &Value) -> Result<ApiStart, String> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("approvals must be a boolean".to_string()),
     };
+    let max_iterations = map.get("max_iterations").map(parse_max_iterations).transpose()?;
     let rest: serde_json::Map<String, Value> = map
         .iter()
-        .filter(|(k, _)| k.as_str() != "approvals")
+        .filter(|(k, _)| !matches!(k.as_str(), "approvals" | "max_iterations"))
         .map(|(k, v)| (if k == "deadline_secs" { "deadline_seconds".to_string() } else { k.clone() }, v.clone()))
         .collect();
     match parse_args(AgentToolMode::Background, &Value::Object(rest)) {
-        Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals, tool_call: None }),
+        Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals, tool_call: None, max_iterations, bound_task: None }),
         Err((_, result, _, _)) => Err(result["content"][0]["text"]
             .as_str()
             .unwrap_or("invalid arguments")
@@ -750,12 +818,15 @@ pub enum AdmitOrigin<'a> {
     /// per-turn slot (there is no turn), the per-principal API cap before the `agent_run` quota, `approval_reachable` = `approvals`, no nesting
     /// and no attachments. `ctx` is a synthetic context whose `conversation` is never read.
     /// `tool_call`: `Some(tool)` for a direct tool call (the profile is built, not read; `api:tool_calls` was authorized by the caller).
-    Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str> },
+    /// `max_iterations`: the start's lower model-call limit ([`lower_max_iterations`]).
+    /// `subject`: the bound task's user of a task-bound direct tool call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the API cap
+    /// and the `agent_run` quota are its; every authorization stays `ctx.principal`'s. `None` for every other start.
+    Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str>, max_iterations: Option<u32>, subject: Option<PrincipalId> },
     /// A capability starting a BACKGROUND run under its own task (`POST /v1/agent-runs` with `background: true`, spec 5.1): like `Api` for the
     /// slotless parts (no turn slot, no end signal, approvals only when the manifest opts in (`approvals`), headroom read-only before the quota) but without the API's per-user cap,
     /// authorizing `tool:kubeclaw/run_agent` first and with `via` on every authorization. `ctx` is the parent task's context.
     /// `scope_task`: the capability's task (the run's parent), the task the run's task-scoped resources belong to.
-    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool, scope_task: Uuid, scoped: bool },
+    CapabilityTask { via: &'a str, run_id: Uuid, ceiling: Option<&'a [String]>, approvals: bool, scope_task: Uuid, scoped: bool, max_iterations: Option<u32> },
 }
 
 impl<'a> AdmitOrigin<'a> {
@@ -771,6 +842,14 @@ impl<'a> AdmitOrigin<'a> {
     fn capability_scoped(&self) -> Option<bool> {
         match *self {
             AdmitOrigin::CapabilityTask { scoped, .. } => Some(scoped),
+            _ => None,
+        }
+    }
+
+    /// The start's `max_iterations` (the API and a capability's background start); `None` for the model and capability foreground.
+    fn max_iterations(&self) -> Option<u32> {
+        match *self {
+            AdmitOrigin::Api { max_iterations, .. } | AdmitOrigin::CapabilityTask { max_iterations, .. } => max_iterations,
             _ => None,
         }
     }
@@ -791,6 +870,9 @@ struct Detached {
     approvals: bool,
     run_id: Uuid,
     api_cap: bool,
+    /// The principal the API cap and the `agent_run` quota are charged to: the subject of a task-bound direct tool call, else `None`
+    /// (`ctx.principal`).
+    charged: Option<PrincipalId>,
 }
 
 /// A refusal of the shared core. `TurnEnded` is the capability origin's "the turn is not live" (nothing spent); the model origin maps it to
@@ -808,6 +890,8 @@ enum CoreRefusal {
     /// API origin only: the principal's 20 running tasks or the global background cap is reached (the text names which). Decided
     /// read-only BEFORE the `agent_run` quota is charged.
     ApiCapacity(String),
+    /// API and capability background starts only: the start's `max_iterations` is above the profile's effective limit. Nothing was spent.
+    MaxIterationsAbove,
 }
 
 impl From<PreDispatchRefusal> for CoreRefusal {
@@ -847,7 +931,7 @@ pub async fn admit(
         Err(CoreRefusal::Refused(r) | CoreRefusal::Denied(r)) => Err(r),
         // The model path's slot refusal covers a turn that is not live too (`consume_agent_slot` is false for both).
         Err(CoreRefusal::TurnEnded) => Err(turn_limit_reached()),
-        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_)) => anyhow::bail!("an API refusal came back for a model admission"),
+        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_) | CoreRefusal::MaxIterationsAbove) => anyhow::bail!("an API refusal came back for a model admission"),
     })
 }
 
@@ -875,7 +959,7 @@ pub async fn admit_for_capability(
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
         Err(CoreRefusal::Denied(r)) => CapabilityAdmit::Denied(r),
         Err(CoreRefusal::TurnEnded) => CapabilityAdmit::TurnEnded,
-        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_)) => anyhow::bail!("an API refusal came back for a capability admission"),
+        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_) | CoreRefusal::MaxIterationsAbove) => anyhow::bail!("an API refusal came back for a capability admission"),
     })
 }
 
@@ -893,19 +977,23 @@ pub enum ApiAdmit {
     Quota(String),
     /// The principal's running-task cap or the global background cap is reached (the text names which). Nothing was spent.
     Capacity(String),
+    /// The start's `max_iterations` is above the profile's effective limit. Nothing was spent.
+    MaxIterationsAbove,
 }
 
-/// The API origin of the admission core (see `AdmitOrigin::Api`). `ctx` is the synthetic admission context; `run_id` the idempotent id.
-pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart, run_id: Uuid) -> anyhow::Result<ApiAdmit> {
+/// The API origin of the admission core (see `AdmitOrigin::Api`). `ctx` is the synthetic admission context; `run_id` the idempotent id;
+/// `subject` the bound task's user of a task-bound direct tool call.
+pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart, run_id: Uuid, subject: Option<PrincipalId>) -> anyhow::Result<ApiAdmit> {
     let mut arguments = json!({"profile": start.profile, "task": start.task});
     if let Some(d) = start.deadline_seconds {
         arguments["deadline_seconds"] = json!(d);
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Api { approvals: start.approvals, run_id, tool_call: start.tool_call.as_deref() }, "", &arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Api { approvals: start.approvals, run_id, tool_call: start.tool_call.as_deref(), max_iterations: start.max_iterations, subject }, "", &arguments).await? {
         Ok((admission, _, _)) => ApiAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(_) | CoreRefusal::Denied(_)) => ApiAdmit::NotAvailable,
         Err(CoreRefusal::ApiCapped) => ApiAdmit::TooManyRuns,
         Err(CoreRefusal::ApiCapacity(text)) => ApiAdmit::Capacity(text),
+        Err(CoreRefusal::MaxIterationsAbove) => ApiAdmit::MaxIterationsAbove,
         Err(CoreRefusal::ApiQuota((_, result, _, _))) => ApiAdmit::Quota(result["content"][0]["text"].as_str().unwrap_or("quota exceeded for agent_run").to_string()),
         Err(CoreRefusal::TurnEnded) => anyhow::bail!("an API admission reported an ended turn"),
     })
@@ -931,6 +1019,8 @@ pub(super) enum CapabilityTaskAdmit {
     Quota(String),
     /// The user's running-task cap or the global background cap is reached (read-only, nothing spent).
     Capacity(String),
+    /// The start's `max_iterations` is above the profile's effective limit (nothing spent).
+    MaxIterationsAbove,
 }
 
 fn refusal_text(r: &PreDispatchRefusal) -> String {
@@ -946,6 +1036,8 @@ pub(super) struct CapabilityTaskStart<'a> {
     pub scope_task: Uuid,
     /// The run is under a target scope: the start's body names one, or the parent's task row holds one.
     pub scoped: bool,
+    /// The body's `max_iterations` (lowers the profile's limit).
+    pub max_iterations: Option<u32>,
 }
 
 /// The capability-task origin of the admission core (see `AdmitOrigin::CapabilityTask`). `ctx` is the parent task's context
@@ -956,17 +1048,18 @@ pub(super) async fn admit_for_capability_task(
     start: CapabilityTaskStart<'_>,
     arguments: &Value,
 ) -> anyhow::Result<CapabilityTaskAdmit> {
-    let CapabilityTaskStart { via, run_id, ceiling, approvals, scope_task, scoped } = start;
+    let CapabilityTaskStart { via, run_id, ceiling, approvals, scope_task, scoped, max_iterations } = start;
     match via.strip_prefix("capability:") {
         Some(name) if valid_capability_name(name) => {}
         _ => anyhow::bail!("admit_for_capability_task was handed a malformed via {via:?}; expected capability:<name>"),
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals, scope_task, scoped }, "", arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::CapabilityTask { via, run_id, ceiling, approvals, scope_task, scoped, max_iterations }, "", arguments).await? {
         Ok((admission, _, _)) => CapabilityTaskAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(r)) => CapabilityTaskAdmit::Refused(refusal_text(&r)),
         Err(CoreRefusal::Denied(r)) => CapabilityTaskAdmit::Denied(refusal_text(&r)),
         Err(CoreRefusal::ApiQuota(r)) => CapabilityTaskAdmit::Quota(refusal_text(&r)),
         Err(CoreRefusal::ApiCapacity(text)) => CapabilityTaskAdmit::Capacity(text),
+        Err(CoreRefusal::MaxIterationsAbove) => CapabilityTaskAdmit::MaxIterationsAbove,
         Err(CoreRefusal::TurnEnded | CoreRefusal::ApiCapped) => anyhow::bail!("a turn-bound refusal came back for a capability task admission"),
     })
 }
@@ -1078,8 +1171,9 @@ async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool, 
 /// The read-only gates of a run with no turn, decided BEFORE the `agent_run` quota is charged so a refusal spends no token: the
 /// API's per-principal cap of non-terminal runs (`api_cap`), then the caps `create_task` enforces. A concurrent start can still take the
 /// last slot after this read (the API's per-user start lock closes that between API starts); `create_task` then decides.
-async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::control::AgentRunLimits, api_cap: bool) -> anyhow::Result<Result<(), CoreRefusal>> {
-    if api_cap && agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
+/// The API cap is counted for `d.charged` (a task-bound call's subject) when set; the headroom stays `ctx.principal`'s (its task row).
+async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::control::AgentRunLimits, d: &Detached) -> anyhow::Result<Result<(), CoreRefusal>> {
+    if d.api_cap && agent_run::count_active_api_runs(&deps.pool, d.charged.unwrap_or(ctx.principal).0).await? >= i64::from(limits.api_max_per_principal) {
         return Ok(Err(CoreRefusal::ApiCapped));
     }
     Ok(match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background), deps.turn_control.max_running_tasks_per_principal()).await? {
@@ -1087,6 +1181,20 @@ async fn detached_gate(deps: &TurnDeps, ctx: &TurnContext, limits: &super::contr
         kubeclaw_store::task::Headroom::PrincipalCap => Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", deps.turn_control.max_running_tasks_per_principal()))),
         kubeclaw_store::task::Headroom::GlobalCap => Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string())),
     })
+}
+
+/// A start's `max_iterations` only lowers the run's limit: above the profile's effective limit (its `max_iterations` held to the
+/// operator ceiling) it is refused; otherwise the admission's profile (and so the run's stored snapshot) takes it.
+fn lower_max_iterations(profile: &mut AgentProfile, requested: Option<u32>, ceiling: u32) -> Result<(), CoreRefusal> {
+    let Some(n) = requested else {
+        return Ok(());
+    };
+    let limit = run::run_iteration_limit(u32::try_from(profile.max_iterations).unwrap_or(1), ceiling);
+    if usize::try_from(n).map_or(true, |n| n > limit) {
+        return Err(CoreRefusal::MaxIterationsAbove);
+    }
+    profile.max_iterations = i32::try_from(n).unwrap_or(1);
+    Ok(())
 }
 
 async fn admit_core(
@@ -1109,9 +1217,9 @@ async fn admit_core(
             (*mode, None, None, None)
         }
         AdmitOrigin::Capability { via, .. } => (AgentToolMode::Foreground, Some(via), Some(via), None),
-        AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some(Detached { approvals, run_id, api_cap: true })),
+        AdmitOrigin::Api { approvals, run_id, subject, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some(Detached { approvals, run_id, api_cap: true, charged: subject })),
         AdmitOrigin::CapabilityTask { via, run_id, approvals, .. } => {
-            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals, run_id, api_cap: false }))
+            (AgentToolMode::Background, Some(via), Some(via), Some(Detached { approvals, run_id, api_cap: false, charged: None }))
         }
     };
     let direct_tool = if let AdmitOrigin::Api { tool_call, .. } = origin { tool_call } else { None };
@@ -1131,7 +1239,7 @@ async fn admit_core(
             return Ok(Err(CoreRefusal::Denied(not_available())));
         }
     }
-    let profile = match direct_tool {
+    let mut profile = match direct_tool {
         Some(tool) => tool_call_profile(tool),
         None => match stored_profile(deps, ctx, &args.profile, audit_via).await? {
             Ok(profile) => profile,
@@ -1145,6 +1253,9 @@ async fn admit_core(
     if direct_tool.is_none() && !model_allowed(&profile, &deps.model, &limits.allowed_models) {
         tracing::warn!(profile = %profile.name, model = ?profile.model, "agent profile names a model that is no longer allowed: run refused");
         return Ok(Err(not_available().into()));
+    }
+    if let Err(r) = lower_max_iterations(&mut profile, origin.max_iterations(), limits.max_iterations) {
+        return Ok(Err(r));
     }
     // N2: a call from a run context starts a run one level deeper than the caller. Above the maximum it is refused BEFORE anything is
     // consumed (defence in depth: the tool is not offered there). A call from a turn is depth 0, never above the maximum.
@@ -1199,7 +1310,7 @@ async fn admit_core(
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
     // The API origin has no turn: no slot, no end signal; its gate (per-principal cap, headroom) comes BEFORE the quota (spec 8.2 steps 5, 6).
     let end = if let Some(d) = api {
-        if let Err(refused) = detached_gate(deps, ctx, limits, d.api_cap).await? {
+        if let Err(refused) = detached_gate(deps, ctx, limits, &d).await? {
             return Ok(Err(refused));
         }
         None
@@ -1210,7 +1321,7 @@ async fn admit_core(
             SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
         }
     };
-    if let Err(refusal) = consume_agent_run_quota(deps, ctx, api.is_some()).await? {
+    if let Err(refusal) = consume_agent_run_quota(deps, ctx, api.is_some(), api.as_ref().and_then(|d| d.charged)).await? {
         return Ok(Err(refusal));
     }
     // An approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
@@ -1284,11 +1395,12 @@ async fn admit_core(
 }
 
 /// Owner admission (HA-D2, W26), then the `agent_run` quota consume of an admitted subagent start. `Err(refusal)` for an exceeded or
-/// anonymous-denied quota (an API start's refusal is [`CoreRefusal::ApiQuota`]).
-async fn consume_agent_run_quota(deps: &TurnDeps, ctx: &TurnContext, api: bool) -> anyhow::Result<Result<(), CoreRefusal>> {
+/// anonymous-denied quota (an API start's refusal is [`CoreRefusal::ApiQuota`]). `charged`: the principal the token is taken from when it
+/// is not `ctx.principal` (a task-bound direct tool call's subject, docs/specs/2027-01-01-v2-task-bound-tool-calls.md).
+async fn consume_agent_run_quota(deps: &TurnDeps, ctx: &TurnContext, api: bool, charged: Option<PrincipalId>) -> anyhow::Result<Result<(), CoreRefusal>> {
     crate::turn::durable::admit(deps, ctx)?;
     let quota_refusal = |r: PreDispatchRefusal| if api { CoreRefusal::ApiQuota(r) } else { CoreRefusal::Refused(r) };
-    Ok(match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
+    Ok(match quota::check_and_consume(&deps.pool, &charged.unwrap_or(ctx.principal), Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
         QuotaDecision::Allow => Ok(()),
         QuotaDecision::Exceeded { retry_after_secs } => Err(quota_refusal(refusal(
             metrics::RefusalKind::Platform,
@@ -1686,7 +1798,7 @@ mod tests {
         let ok = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "deadline_seconds": 30})).unwrap();
         assert_eq!(
             ok,
-            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30), target_scope: None }
+            RunBody { profile: "p".into(), task: "t".into(), attachments: vec![], background: true, deadline_seconds: Some(30), target_scope: None, max_iterations: None }
         );
         let fg = validate_run_body(&json!({"profile": "p", "task": "t"})).unwrap();
         assert!(!fg.background && fg.deadline_seconds.is_none());
@@ -1722,6 +1834,60 @@ mod tests {
         assert!(body_err(json!({"profile": "p", "task": "a\u{0}b", "background": true})).contains("NUL"));
         assert!(body_err(json!({"profile": "p", "background": true})).contains("task must be a string"));
         assert!(body_err(json!({"task": "t", "background": true})).contains("profile must be a string"));
+        // `max_iterations`: an integer 1..=100, only with background true.
+        for n in [1, 100] {
+            let b = validate_run_body(&json!({"profile": "p", "task": "t", "background": true, "max_iterations": n})).unwrap();
+            assert_eq!(b.max_iterations, Some(n));
+        }
+        for bad in [json!(0), json!(101), json!(1.5), json!("3"), json!(null), json!(-1)] {
+            let e = body_err(json!({"profile": "p", "task": "t", "background": true, "max_iterations": bad}));
+            assert_eq!(e, format!("{MAX_ITERATIONS_INVALID_PREFIX}max_iterations must be an integer from 1 to 100"), "{bad}");
+        }
+        for bg in [json!({}), json!({"background": false})] {
+            let mut v = json!({"profile": "p", "task": "t", "max_iterations": 3});
+            v.as_object_mut().unwrap().extend(bg.as_object().unwrap().clone());
+            assert_eq!(body_err(v), "max_iterations needs background: true");
+        }
+    }
+
+    fn profile_with(max_iterations: i32) -> AgentProfile {
+        AgentProfile { max_iterations, ..tool_call_profile("x") }
+    }
+
+    #[test]
+    fn max_iterations_only_lowers_the_profile_limit() {
+        // (profile, ceiling, requested) -> the profile's value afterwards, or `None` for the refusal.
+        let table: [(i32, u32, Option<u32>, Option<i32>); 7] = [
+            (10, 25, Some(3), Some(3)),
+            (10, 25, Some(10), Some(10)),
+            (10, 25, Some(11), None),
+            (40, 25, Some(25), Some(25)),
+            (40, 25, Some(26), None),
+            (10, 25, None, Some(10)),
+            (40, 25, None, Some(40)),
+        ];
+        for (stored, ceiling, requested, want) in table {
+            let mut p = profile_with(stored);
+            match (lower_max_iterations(&mut p, requested, ceiling), want) {
+                (Ok(()), Some(n)) => assert_eq!(p.max_iterations, n, "{stored} {ceiling} {requested:?}"),
+                (Err(CoreRefusal::MaxIterationsAbove), None) => assert_eq!(p.max_iterations, stored, "a refusal changes nothing"),
+                (got, _) => panic!("{stored} {ceiling} {requested:?}: {}", if got.is_ok() { "admitted" } else { "refused" }),
+            }
+        }
+    }
+
+    #[test]
+    fn api_start_parses_max_iterations() {
+        let s = validate_api_start(&json!({"profile": "p", "task": "t", "max_iterations": 5})).unwrap();
+        assert_eq!(s.max_iterations, Some(5));
+        assert_eq!(validate_api_start(&json!({"profile": "p", "task": "t"})).unwrap().max_iterations, None);
+        for bad in [json!(0), json!(101), json!("5"), json!(null)] {
+            let e = validate_api_start(&json!({"profile": "p", "task": "t", "max_iterations": bad})).expect_err("refused");
+            assert_eq!(e, "max_iterations must be an integer from 1 to 100", "{bad}");
+        }
+        let e = validate_tool_call_start(&json!({"tool": "x", "max_iterations": 5})).expect_err("refused");
+        assert_eq!(e, "unknown field max_iterations");
+        assert_eq!(validate_tool_call_start(&json!({"tool": "x"})).unwrap().max_iterations, None);
     }
 
     #[test]
@@ -1760,11 +1926,54 @@ mod tests {
             let err = parse_args(mode, &json!({"profile": "p", "task": "t", "target_scope": scope})).err().expect("refused");
             assert!(err.1["content"][0]["text"].as_str().unwrap().contains("unexpected argument `target_scope`"), "{err:?}");
         }
-        // The API-key start and the direct tool-call start refuse it too: their runs are never scoped.
+        // The API-key start and the direct tool-call start refuse it too: a body never sets a scope (a direct call is scoped only by
+        // the task it is bound to, `bound_task`).
         let e = validate_api_start(&json!({"profile": "p", "task": "t", "target_scope": scope})).expect_err("refused");
         assert!(e.contains("unexpected argument `target_scope`"), "{e}");
         let e = validate_tool_call_start(&json!({"tool": "x", "target_scope": scope})).expect_err("refused");
         assert!(e.contains("target_scope"), "{e}");
+    }
+
+    #[test]
+    fn a_tool_call_start_takes_an_optional_bound_task() {
+        let start = validate_tool_call_start(&json!({"tool": "x"})).unwrap();
+        assert_eq!(start.bound_task, None);
+        let start = validate_tool_call_start(&json!({"tool": "x", "bound_task": {"capability": "echo", "external_id": "Eng-1"}})).unwrap();
+        assert_eq!(start.bound_task, Some(BoundTaskRef { capability: "echo".into(), external_id: "Eng-1".into() }));
+        // The run body built from it carries no binding: the task text is the tool and its arguments only.
+        assert!(!start.task.contains("bound_task") && !start.task.contains("Eng-1"), "{}", start.task);
+    }
+
+    #[test]
+    fn a_bad_bound_task_is_refused_with_its_own_text() {
+        let long = "a".repeat(129);
+        let bad = [
+            json!("Eng-1"),
+            json!(["echo", "Eng-1"]),
+            json!({"external_id": "Eng-1"}),
+            json!({"capability": "echo"}),
+            json!({"capability": "echo", "external_id": 7}),
+            json!({"capability": 7, "external_id": "Eng-1"}),
+            json!({"capability": "Echo", "external_id": "Eng-1"}),
+            json!({"capability": "a/b", "external_id": "Eng-1"}),
+            json!({"capability": "echo", "external_id": ".x"}),
+            json!({"capability": "echo", "external_id": long}),
+            json!({"capability": "echo", "external_id": "a b"}),
+        ];
+        for b in bad {
+            let e = validate_tool_call_start(&json!({"tool": "x", "bound_task": b})).expect_err("refused");
+            assert_eq!(e, BOUND_TASK_RULE, "{b}");
+            assert!(e.starts_with("bound_task"));
+            assert!(!e.contains("Eng-1") && !e.contains("Echo") && !e.contains("a/b") && !e.contains("a b"), "{e}");
+        }
+        let e = validate_tool_call_start(&json!({"tool": "x", "bound_task": {"capability": "echo", "external_id": "E", "x": 1}})).expect_err("refused");
+        assert_eq!(e, "unknown field bound_task.x");
+    }
+
+    #[test]
+    fn an_agent_run_start_does_not_take_bound_task() {
+        let e = validate_api_start(&json!({"profile": "p", "task": "t", "bound_task": {"capability": "echo", "external_id": "E"}})).expect_err("refused");
+        assert!(e.contains("unexpected argument `bound_task`"), "{e}");
     }
 
     fn cap_tool(cap: &str, name: &str) -> VisibleTool {

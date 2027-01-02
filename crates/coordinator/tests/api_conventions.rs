@@ -814,7 +814,9 @@ fn operator_tool_call_keys(
         })
         .cloned()
         .collect();
-    k.insert("tool".to_string());
+    for key in ["tool", "bound_task", "subject"] {
+        k.insert(key.to_string());
+    }
     k
 }
 
@@ -2677,11 +2679,20 @@ const AGENT_COUNTERS: &[&str] = &[
     "approval_count",
     "is_error",
 ];
-const AGENT_FULL_EXTRA: &[&str] = &["task", "pending_approval_id", "result", "result_source"];
-const TOOL_LIST_EXTRA: &[&str] = &["tool"];
+const AGENT_FULL_EXTRA: &[&str] = &[
+    "task",
+    "pending_approval_id",
+    "last_approval",
+    "result",
+    "result_source",
+];
+/// A direct tool call's own keys; `bound_task` and `subject` are `null` for an unbound call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md).
+const TOOL_LIST_EXTRA: &[&str] = &["tool", "bound_task", "subject"];
 const TOOL_FULL_EXTRA: &[&str] = &[
     "arguments",
     "pending_approval_id",
+    "last_approval",
+    "job_name",
     "is_error",
     "result",
     "truncated",
@@ -2805,7 +2816,7 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
         keys_of_view(&[COMMON, AGENT_COUNTERS, OPERATOR_EXTRA, OPERATOR_FULL_EXTRA]);
     let delegated_agent_full: std::collections::BTreeSet<String> = agent_full
         .iter()
-        .filter(|k| *k != "pending_approval_id")
+        .filter(|k| *k != "pending_approval_id" && *k != "last_approval")
         .cloned()
         .collect();
     let (mut seen_agent, mut seen_tool, mut seen_terminal) = (0, 0, 0);

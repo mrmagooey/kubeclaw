@@ -305,6 +305,7 @@ mod warm_tests {
             mounts: Vec::new(),
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -328,6 +329,7 @@ mod warm_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 

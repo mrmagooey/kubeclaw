@@ -6,7 +6,9 @@
 //! No budget unit is taken here: the parent's nested-call unit is spent inside the store transaction that inserts the child, so a refused
 //! start spends nothing. Every refusal after the principal is known writes a deny row through `refuse()` (the launcher's own policy
 //! denial is already audited and writes no second row).
-use super::agent_runs::{custom, permission_denied, unavailable, BODY_CAP_BYTES, RESOURCE};
+use super::agent_runs::{
+    custom, invalid_max_iterations, permission_denied, unavailable, BODY_CAP_BYTES, RESOURCE,
+};
 use super::error::Reason;
 use super::permits::{Pool, RoutePermit};
 use super::wire::read_capped_body_with;
@@ -27,6 +29,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_store::agent_run::{self, ChildRun, RunStatus};
+use kubeclaw_store::approval_request::LastApproval;
 use kubeclaw_store::audit;
 use kubeclaw_store::run_export::Anchor;
 use kubeclaw_store::task::{CancelTaskOutcome, TaskId};
@@ -59,8 +62,8 @@ pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Rea
 /// The run object of a capability-started run without its result: `run_view::base`, the agent counters, `parent_task` and
 /// `started_via`. The read routes add `result` and `result_source`; a start answer adds them as `null`. The `user` is `{"id"}` only: a
 /// capability sees a username only through `identity_claims.username` on a verified channel, never from a run view (amended in final
-/// review).
-pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
+/// review). `last` is the run's `last_approval` (`None` renders `null`).
+pub(crate) fn view_json(child: &ChildRun, last: Option<&LastApproval>) -> Map<String, Value> {
     let user = json!({"id": child.run.row.principal});
     let mut m = run_view::base(&child.run, &user);
     run_view::agent_counters(&mut m, &child.run.row);
@@ -73,6 +76,10 @@ pub(crate) fn view_json(child: &ChildRun) -> Map<String, Value> {
     m.insert(
         "pending_approval_id".to_string(),
         json!(child.pending_approval_id),
+    );
+    m.insert(
+        "last_approval".to_string(),
+        run_view::last_approval_json(last),
     );
     m.insert("progress".to_string(), progress_json(child));
     m.insert(
@@ -117,7 +124,7 @@ fn progress_json(child: &ChildRun) -> Value {
 /// The answer of a new start: the run object with no result yet (202), with the file retrieval token when one is issued. A replay
 /// (200) answers the full view, result included.
 fn run_response(child: &ChildRun, status: StatusCode, export_token: Option<String>) -> Response {
-    let mut view = view_json(child);
+    let mut view = view_json(child, None);
     view.insert("result".to_string(), Value::Null);
     view.insert("result_source".to_string(), Value::Null);
     if let Some(token) = export_token {
@@ -252,6 +259,10 @@ async fn answer(
         BackgroundRunOutcome::TargetScopeTooLate => {
             refused(state, principal, via, resource, Reason::TargetScopeTooLate).await
         }
+        BackgroundRunOutcome::MaxIterationsAbove => {
+            let why = crate::turn::agent::MAX_ITERATIONS_ABOVE_PROFILE;
+            invalid_max_iterations(state, principal, via, resource, None, why).await
+        }
         BackgroundRunOutcome::Internal => Err(Reason::Internal),
     }
 }
@@ -300,6 +311,7 @@ pub(crate) async fn start(
             max_nested_calls,
             target_scope: body.target_scope,
             scope_required,
+            max_iterations: body.max_iterations,
         })
         .await;
     answer(state, principal, &via, &resource, outcome).await
@@ -457,13 +469,29 @@ pub(crate) async fn run_view(
     child: &ChildRun,
     with_result: bool,
 ) -> Result<Value, Reason> {
-    let mut view = view_json(child);
+    let last = last_approvals(state, std::slice::from_ref(child)).await?;
+    let mut view = view_json(child, last.get(&child.run.row.id));
     if with_result {
         let (result, source) = result_of(state, child).await?;
         view.insert("result".to_string(), result);
         view.insert("result_source".to_string(), source);
     }
     Ok(Value::Object(view))
+}
+
+/// The `last_approval` of each of `children` that may park (one query for a whole list page; a run that cannot park has none).
+async fn last_approvals(
+    state: &GatewayState,
+    children: &[ChildRun],
+) -> Result<std::collections::HashMap<Uuid, LastApproval>, Reason> {
+    let ids: Vec<Uuid> = children
+        .iter()
+        .filter(|c| c.run.row.approval_reachable)
+        .map(|c| c.run.row.id)
+        .collect();
+    kubeclaw_store::approval_request::last_decided_for_runs(&state.pool, &ids)
+        .await
+        .map_err(internal("gateway background run approval read failed"))
 }
 
 fn finish(answer: Result<Response, Reason>) -> Response {
@@ -626,10 +654,11 @@ async fn list(state: &GatewayState, headers: &HeaderMap, uri: &Uri) -> Result<Re
     let page = Page::from_probe(rows, q.limit, |r| {
         ts_id_key(r.run.row.created_at, r.run.row.id)
     });
+    let last = last_approvals(state, &page.items).await?;
     let items = page
         .items
         .iter()
-        .map(|child| Value::Object(view_json(child)))
+        .map(|child| Value::Object(view_json(child, last.get(&child.run.row.id))))
         .collect::<Vec<_>>();
     Ok(Json(json!({"items": items, "next_cursor": page.next_cursor})).into_response())
 }

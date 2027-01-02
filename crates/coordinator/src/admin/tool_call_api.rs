@@ -75,13 +75,35 @@ fn is_terminal(run: &ApiRun) -> bool {
 }
 
 /// An item of the list (pub: the docs test derives the documented keys from it): the call without `arguments`, `result`, `is_error`,
-/// `truncated` and `pending_approval_id`.
+/// `truncated`, `pending_approval_id`, `last_approval` and `job_name`.
 pub fn list_item(run: &ApiRun, user: &Value) -> Value {
     let mut v = super::run_view::base(run, user);
     v.insert("tool".into(), tool_and_arguments(run).0);
+    let (bound_task, subject) = binding_keys(run);
+    v.insert("bound_task".into(), bound_task);
+    v.insert("subject".into(), subject);
     Value::Object(v)
 }
 
+/// `bound_task` (`{capability, external_id}`) and `subject` (`{id}`) of a task-bound call, both `null` for an unbound one
+/// (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D1). The subject is named by id only: the caller is not entitled to another user's
+/// username.
+fn binding_keys(run: &ApiRun) -> (Value, Value) {
+    let row = &run.row;
+    match (
+        &row.bound_task_capability,
+        &row.bound_task_external_id,
+        row.subject_principal,
+    ) {
+        (Some(capability), Some(external_id), Some(subject)) => (
+            json!({"capability": capability, "external_id": external_id}),
+            json!({"id": subject}),
+        ),
+        _ => (Value::Null, Value::Null),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one value per key of the view
 fn view(
     run: &ApiRun,
     user: &Value,
@@ -89,10 +111,14 @@ fn view(
     is_error: Value,
     truncated: bool,
     pending: Value,
+    last_approval: Value,
+    job_name: Value,
 ) -> Value {
     let mut v = list_item(run, user);
     v["arguments"] = tool_and_arguments(run).1;
     v["pending_approval_id"] = pending;
+    v["last_approval"] = last_approval;
+    v["job_name"] = job_name;
     v["is_error"] = is_error;
     v["result"] = result;
     v["truncated"] = json!(truncated);
@@ -101,15 +127,35 @@ fn view(
 
 /// The view of a call this very request started (pub: the docs test derives the documented keys from it): `pending`, no result.
 pub fn fresh_view(run: &ApiRun, user: &Value) -> Value {
-    view(run, user, Value::Null, Value::Null, false, Value::Null)
+    view(
+        run,
+        user,
+        Value::Null,
+        Value::Null,
+        false,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    )
 }
 
 /// The full view. A call that completed carries the tool's own result and error flag; a call that ended any other way (timed out,
 /// cancelled, failed) carries the run's report as `result` with `is_error` true; a call that has not ended carries neither.
 pub(crate) fn full_view(run: &ApiRun, read: &RunResult, user: &Value) -> Value {
     let pending = json!(read.pending);
+    let last = super::run_view::last_approval_json(read.last_approval.as_ref());
+    let job = json!(read.job_name);
     if !is_terminal(run) {
-        return view(run, user, Value::Null, Value::Null, false, pending);
+        return view(
+            run,
+            user,
+            Value::Null,
+            Value::Null,
+            false,
+            pending,
+            last,
+            job,
+        );
     }
     let completed = run.row.status() == Some(RunStatus::Completed);
     match read
@@ -125,8 +171,19 @@ pub(crate) fn full_view(run: &ApiRun, read: &RunResult, user: &Value) -> Value {
             json!(r.is_error),
             r.truncated,
             pending,
+            last,
+            job,
         ),
-        None => view(run, user, json!(read.text), json!(true), false, pending),
+        None => view(
+            run,
+            user,
+            json!(read.text),
+            json!(true),
+            false,
+            pending,
+            last,
+            job,
+        ),
     }
 }
 
@@ -275,6 +332,33 @@ async fn delete_route(
     runs::finish(runs::delete(&state, &authed, &id, &uri, Kind::ToolCall).await)
 }
 
+/// The error codes of `POST /v1/tool-calls`: every code of a start ([`super::agent_run_api::START_ERRORS`], shared with
+/// `POST /v1/agent-runs`) and the two of a task-bound call (docs/specs/2027-01-01-v2-task-bound-tool-calls.md D4), which only this route
+/// answers.
+const TOOL_CALL_START_ERRORS: &[&str] = &[
+    "agent_run_api_disabled",
+    "agent_run_api_unavailable",
+    "invalid_idempotency_key",
+    "api_not_permitted",
+    "idempotency_key_used",
+    "agent_not_available",
+    "tool_not_available",
+    "too_many_runs",
+    "quota_exceeded",
+    "capacity_reached",
+    "request_in_progress",
+    "start_busy",
+    "invalid_profile",
+    "invalid_task",
+    "invalid_tool",
+    "invalid_arguments",
+    "invalid_deadline_secs",
+    "invalid_approvals",
+    "invalid_attachments",
+    "task_not_permitted",
+    "invalid_bound_task",
+];
+
 /// The declarations of the direct tool-call routes (the shape of the agent-run routes with the tool call's own views).
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
@@ -286,8 +370,13 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             ("arguments", open_obj(vec![])),
             ("deadline_secs", integer()),
             ("approvals", boolean()),
+            (
+                "bound_task",
+                obj(vec![("capability", string()), ("external_id", string())]),
+            ),
         ],
     );
+
     vec![
         doc(
             "POST",
@@ -299,7 +388,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         .body(start)
         .ok(202, r("ToolCall"))
         .ok(200, r("ToolCall"))
-        .errors(super::agent_run_api::START_ERRORS),
+        .errors(TOOL_CALL_START_ERRORS),
         doc(
             "GET",
             "/v1/tool-calls",
@@ -384,6 +473,52 @@ mod tests {
             text: text.map(str::to_string),
             source: text.map(|_| "task"),
             pending: None,
+            last_approval: None,
+            job_name: None,
+        }
+    }
+
+    #[test]
+    fn the_tool_call_start_errors_are_the_start_errors_and_the_two_binding_codes() {
+        let (shared, extra) =
+            TOOL_CALL_START_ERRORS.split_at(super::super::agent_run_api::START_ERRORS.len());
+        assert_eq!(shared, super::super::agent_run_api::START_ERRORS);
+        assert_eq!(extra, ["task_not_permitted", "invalid_bound_task"]);
+    }
+
+    #[test]
+    fn a_bound_call_names_its_task_and_the_subject_id_only() {
+        let unbound = call(RunStatus::Pending);
+        let item = list_item(&unbound, &Value::Null);
+        assert_eq!(
+            (item["bound_task"].clone(), item["subject"].clone()),
+            (Value::Null, Value::Null)
+        );
+        assert!(
+            item.as_object().unwrap().contains_key("bound_task")
+                && item.as_object().unwrap().contains_key("subject")
+        );
+        let subject = Uuid::new_v4();
+        let bound =
+            call(RunStatus::Pending).with_binding(Some(&kubeclaw_store::agent_run::BoundTask {
+                task: Uuid::new_v4(),
+                subject,
+                capability: "echo".into(),
+                external_id: "Eng-1".into(),
+            }));
+        for v in [
+            list_item(&bound, &Value::Null),
+            fresh_view(&bound, &Value::Null),
+        ] {
+            assert_eq!(
+                v["bound_task"],
+                json!({"capability": "echo", "external_id": "Eng-1"})
+            );
+            assert_eq!(
+                v["subject"],
+                json!({"id": subject}),
+                "the id only, never a username"
+            );
         }
     }
 
@@ -487,6 +622,8 @@ mod tests {
                 text: None,
                 source: None,
                 pending: Some(id),
+                last_approval: None,
+                job_name: None,
             },
             &Value::Null,
         );

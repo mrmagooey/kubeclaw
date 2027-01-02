@@ -1499,7 +1499,7 @@ pub fn parse_agent_max_iterations(raw: Option<&std::ffi::OsStr>) -> anyhow::Resu
         raw,
         crate::turn::control::DEFAULT_AGENT_MAX_ITERATIONS as u64,
         1,
-        100,
+        u64::from(crate::turn::control::MAX_AGENT_MAX_ITERATIONS),
     )?;
     Ok(u32::try_from(n)?)
 }

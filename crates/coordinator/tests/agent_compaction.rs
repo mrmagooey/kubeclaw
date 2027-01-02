@@ -13,7 +13,7 @@ use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent};
 use kubeclaw_coordinator::task::agent_pass;
-use kubeclaw_coordinator::turn::agent::{run_metrics, set_summary_timeout_for_test, FINAL_REPORT_LINE, SYSTEM_PREFIX};
+use kubeclaw_coordinator::turn::agent::{calls_left_note, run_metrics, set_summary_timeout_for_test, FINAL_REPORT_LINE, SYSTEM_PREFIX};
 use kubeclaw_coordinator::turn::context::{frame_summary, CARRIED_SUMMARY_LINE, SUMMARIZE_INSTRUCTION, SUMMARIZE_SYSTEM_PROMPT, SUMMARIZE_TAG, SUMMARY_MAX_TOKENS};
 use kubeclaw_coordinator::turn::{run_turn, TurnDeps};
 use kubeclaw_coordinator::FakeCapability;
@@ -354,6 +354,27 @@ async fn a_run_compacts_instead_of_ending_foreground() {
 #[tokio::test]
 async fn a_run_compacts_instead_of_ending_background() {
     a_run_compacts(true).await;
+}
+
+#[tokio::test]
+async fn a_call_that_compacts_keeps_its_calls_left_note() {
+    let _s = SERIAL.lock().await;
+    // Limit 3: every call carries the note. The third call compacts first (the second reply crossed the trigger) and is then sent.
+    let w = world_unclaimed(false, vec![call("r1", None), call("r2", OVER), text("DONE")], vec![text("SUMMARY-ONE")]).await;
+    sqlx::query("UPDATE agent_profile SET max_iterations = 3 WHERE name = 'general'").execute(&w.pool).await.unwrap();
+    let before = compactions(&w);
+    go(&w).await;
+    assert_eq!(compactions(&w) - before, 1, "the third call compacted");
+    let runs = w.router.runs();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(shape(&runs[2]), COMPACTED_SHAPE, "the third request is the compacted one");
+    for (i, left) in [(0, 3), (1, 2), (2, 1)] {
+        let sys = runs[i].system.as_deref().unwrap();
+        assert!(sys.ends_with(&format!("\n\n{}", calls_left_note(left).unwrap())), "call {i}: {sys}");
+    }
+    let sums = w.router.sums();
+    assert!(!sums[0].system.as_deref().unwrap().contains(SYSTEM_PREFIX), "the summariser's prompt is its own");
+    assert_eq!(row(&w.pool).await.status, "completed");
 }
 
 fn report_turn() -> Turn {

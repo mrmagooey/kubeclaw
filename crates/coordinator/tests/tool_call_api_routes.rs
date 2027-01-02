@@ -41,14 +41,17 @@ use uuid::Uuid;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
-const ALL: [&str; 6] = [
+const ALL: [&str; 7] = [
     "api:agent_runs",
     "api:tool_calls",
     "agent:general",
     "tool:plain",
     "tool:reg_gated",
     "tool:failing",
+    "tool:slow",
 ];
+/// How long a `slow` Job stays in flight before it answers.
+const SLOW_HOLD: Duration = Duration::from_secs(8);
 
 // ------------------------------------------------------------------------------------------------ the model
 
@@ -102,6 +105,35 @@ impl LlmProvider for Scripted {
     }
 }
 
+/// Records every request the run sends, in front of the direct-call provider (which answers the direct model in process).
+struct Tap {
+    inner: Arc<dyn LlmProvider>,
+    requests: Mutex<Vec<CompletionRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for Tap {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        self.requests.lock().unwrap().push(req.clone());
+        self.inner.complete(req).await
+    }
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+    fn supports_document(&self, mime: &str) -> bool {
+        self.inner.supports_document(mime)
+    }
+    fn supports_images_for(&self, model: &str) -> bool {
+        self.inner.supports_images_for(model)
+    }
+    fn supports_document_for(&self, model: &str, mime: &str) -> bool {
+        self.inner.supports_document_for(model, mime)
+    }
+    fn provider_label(&self) -> &str {
+        self.inner.provider_label()
+    }
+}
+
 fn text(t: &str) -> Option<Vec<StreamEvent>> {
     Some(vec![
         StreamEvent::TextDelta(t.to_string()),
@@ -133,6 +165,9 @@ struct W {
     /// The only strong reference to the starter (the admin state holds a `Weak`).
     _launcher: Arc<TurnAgentLauncher>,
     llm: Arc<Scripted>,
+    /// The runner `deps.jobs` holds (to read what it was asked to run).
+    jobs: Arc<FakeJobRunner>,
+    tap: Arc<Tap>,
     addr: std::net::SocketAddr,
     http: reqwest::Client,
     ann: PrincipalId,
@@ -218,6 +253,18 @@ async fn world_full(
     starter: bool,
     tune: impl FnOnce(AdminState) -> AdminState,
 ) -> W {
+    world_limits(turns, setup, enabled, starter, tune, None).await
+}
+
+/// [`world_full`] with the agent-run limits replaced when `limits` is `Some`.
+async fn world_limits(
+    turns: Vec<Option<Vec<StreamEvent>>>,
+    setup: Setup,
+    enabled: bool,
+    starter: bool,
+    tune: impl FnOnce(AdminState) -> AdminState,
+    limits: Option<kubeclaw_coordinator::turn::control::AgentRunLimits>,
+) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     ensure_api_channel(&pool).await.unwrap();
     let ann = insert_user(&pool, "ann").await;
@@ -225,7 +272,7 @@ async fn world_full(
     seed_password(&pool, ann).await;
     seed_password(&pool, bob).await;
     // `other` is registered and granted to nobody.
-    for t in ["plain", "reg_gated", "failing", "other"] {
+    for t in ["plain", "reg_gated", "failing", "other", "slow"] {
         insert_tool(&pool, t).await;
     }
     sqlx::query("UPDATE tool_manifest SET requires_approval = true WHERE name = 'reg_gated'")
@@ -234,14 +281,18 @@ async fn world_full(
         .unwrap();
     grant_api(&pool, &[ann, bob], setup).await;
     let llm = Scripted::new(turns);
+    // As the coordinator wires it: the direct model is answered in process, every other model by the (empty) scripted provider.
+    let tap = Arc::new(Tap {
+        inner: DirectCallProvider::wrap(llm.clone()),
+        requests: Mutex::default(),
+    });
     let mut deps = rich_deps(
         pool.clone(),
-        // As the coordinator wires it: the direct model is answered in process, every other model by the (empty) scripted provider.
-        DirectCallProvider::wrap(llm.clone()),
+        tap.clone(),
         Arc::new(FakeCapability::new(vec![], HashMap::new())),
         Arc::new(RecordingSink::default()),
     );
-    deps.jobs = Arc::new(FakeJobRunner::new(HashMap::from([
+    let jobs = Arc::new(FakeJobRunner::new(HashMap::from([
         ("plain".to_string(), job_ok("plain-out")),
         ("reg_gated".to_string(), job_ok("gated-out")),
         (
@@ -250,13 +301,20 @@ async fn world_full(
                 json!({"content": [{"type": "text", "text": "upstream returned 500"}], "isError": true}),
             ),
         ),
-    ])));
+        ("slow".to_string(), job_ok("slow-out")),
+    ]))
+    .with_hold("slow", SLOW_HOLD));
+    deps.jobs = jobs.clone();
     deps.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
         poll_interval: POLL,
         agent_run_max_resumes: 0,
         ..Default::default()
     }));
-    deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)));
+    let control = TurnControl::new(Duration::from_secs(60));
+    deps.turn_control = Arc::new(match limits {
+        Some(l) => control.with_agent_run_limits(l),
+        None => control,
+    });
     let turn_control = deps.turn_control.clone();
     let deps = Arc::new(deps);
     let launcher = Arc::new(TurnAgentLauncher::new(deps.clone()));
@@ -278,6 +336,8 @@ async fn world_full(
         deps,
         _launcher: launcher,
         llm,
+        jobs,
+        tap,
         addr,
         http: reqwest::Client::new(),
         ann,
@@ -515,8 +575,12 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
         )
     );
     assert_eq!(
-        (r.body["result"].clone(), r.body["is_error"].clone()),
-        (Value::Null, Value::Null)
+        (
+            r.body["result"].clone(),
+            r.body["is_error"].clone(),
+            r.body["job_name"].clone()
+        ),
+        (Value::Null, Value::Null, Value::Null)
     );
 
     execute(&w.deps).await;
@@ -538,6 +602,22 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
         "{}",
         got.body
     );
+    // The view names the Job the call ran in: the name derived from the call's one registration.
+    let (job_id, tool, turn_id): (Uuid, String, String) =
+        sqlx::query_as("SELECT job_id, tool, turn_id FROM egress_workload WHERE agent_run_id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    let job_name = kubeclaw_coordinator::jobs::k8s::tool_job_name(&tool, &turn_id, job_id);
+    assert!(job_name.starts_with("kubeclaw-tool-plain-"), "{job_name}");
+    assert_eq!(got.body["job_name"], json!(job_name), "{}", got.body);
+    // ... and it is the Job the runner was asked to create (named from the invocation it received, not from the row).
+    assert_eq!(
+        w.jobs.job_names_for("plain"),
+        vec![Some(job_name)],
+        "the runner's Job"
+    );
     // No request reached a model, and the tool ran exactly once.
     assert_eq!(*w.llm.requests.lock().unwrap(), 0, "a model was asked");
     let (profile, model, tool_calls): (String, Option<String>, i32) =
@@ -557,6 +637,41 @@ async fn a_call_runs_its_tool_once_with_no_model_request_and_serves_the_tools_re
     for absent in ["profile", "task", "model_calls", "iterations"] {
         assert!(got.body.get(absent).is_none(), "{absent}: {}", got.body);
     }
+}
+
+#[tokio::test]
+async fn a_direct_calls_requests_carry_no_calls_left_note() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    let r = call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+    execute(&w.deps).await;
+    let got = get_call(&w, &w.ann_token.clone(), id).await;
+    assert_eq!(
+        (got.body["status"].clone(), got.body["result"].clone()),
+        (json!("completed"), json!("plain-out")),
+        "{}",
+        got.body
+    );
+    // The run's two steps (the call, then its result) are requests to the in-process direct model, with a profile limit of 2: both
+    // would be inside the note's window if the note applied.
+    let reqs = w.tap.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "the call and its result");
+    for req in &reqs {
+        assert_eq!(req.model, DIRECT_MODEL);
+        let system = req.system.as_deref().unwrap_or_default();
+        assert!(
+            !system.contains("model calls with tools are left")
+                && !system.contains("the last model call in this run that can use tools"),
+            "{system}"
+        );
+    }
+    assert_eq!(
+        *w.llm.requests.lock().unwrap(),
+        0,
+        "no request passed to a real model"
+    );
 }
 
 #[tokio::test]
@@ -700,6 +815,14 @@ async fn a_gated_tool_parks_the_call_when_approvals_were_asked_and_a_cancel_ends
     .await
     .expect("the call never parked");
     assert!(parked["pending_approval_id"].is_string(), "{parked}");
+    assert!(
+        parked["last_approval"].is_null(),
+        "nothing decided yet: {parked}"
+    );
+    assert!(
+        parked["job_name"].is_null(),
+        "no Job before the decision: {parked}"
+    );
     assert_eq!(
         (
             parked["result"].clone(),
@@ -756,6 +879,15 @@ async fn a_gated_tool_parks_the_call_when_approvals_were_asked_and_a_cancel_ends
     .await
     .expect("the call never ended cancelled");
     assert_eq!(ended["is_error"], json!(true), "{ended}");
+    // The cancel ended the parked request: it is the call's last approval.
+    assert_eq!(
+        (
+            ended["last_approval"]["id"].as_str(),
+            ended["last_approval"]["outcome"].as_str()
+        ),
+        (Some(approval), Some("cancelled")),
+        "{ended}"
+    );
     assert_eq!(*w.llm.requests.lock().unwrap(), 0);
 }
 
@@ -1281,4 +1413,636 @@ async fn the_key_that_started_a_call_or_a_run_is_named_on_it_and_on_its_approval
         &[],
     )
     .await;
+}
+
+// ------------------------------------------------------------------------------------------------ task-bound calls
+// docs/specs/2027-01-01-v2-task-bound-tool-calls.md: a call bound to a running capability task runs under the task's scope, is charged to
+// the task's user (the subject) and is erased with them, while the key user's grants decide what may be called.
+
+/// A running capability task of `capability` with external id `ext`, owned by `owner` (in an API conversation of the owner's), with the
+/// target scope `scope` when given.
+async fn engagement(w: &W, owner: Uuid, capability: &str, ext: &str, scope: Option<Value>) -> Uuid {
+    use kubeclaw_store::task::{self, CreateOutcome, NewTask};
+    let cref = format!("eng:{}", Uuid::new_v4());
+    let conv = match kubeclaw_store::conversation::create_api_conversation(
+        &w.pool,
+        API_CHANNEL_INSTANCE,
+        &cref,
+        owner,
+    )
+    .await
+    .unwrap()
+    {
+        kubeclaw_store::conversation::ApiConversation::Created(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let new = NewTask {
+        chain_depth: 0,
+        source: "capability",
+        id: None,
+        global_cap: None,
+        capability,
+        external_id: ext,
+        principal: PrincipalId(owner),
+        channel_instance: API_CHANNEL_INSTANCE,
+        conversation_ref: &cref,
+        conversation_id: conv,
+        origin_turn_id: "turn-1",
+        description: "engagement",
+        deadline_seconds: 3600,
+        refuse: None,
+        origin_tool: None,
+        parent: None,
+        scope_from: None,
+        budget: None,
+        max_running_per_principal: task::MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    };
+    let CreateOutcome::Created(row) = task::create_task(&w.pool, &new).await.unwrap() else {
+        panic!("created")
+    };
+    if let Some(scope) = scope {
+        sqlx::query("UPDATE task SET target_scope = $2, target_scope_root = id WHERE id = $1")
+            .bind(row.id.0)
+            .bind(scope)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    row.id.0
+}
+
+/// `invoke task_call:<capability>`: on `user` (its own role) and/or in the API channel's ceiling role.
+async fn grant_task_call(
+    w: &W,
+    user: PrincipalId,
+    capability: &str,
+    on_user: bool,
+    in_ceiling: bool,
+) {
+    let resource = format!("task_call:{capability}");
+    if on_user {
+        common::grant_role(&w.pool, "user", &user.0.to_string(), "invoke", &resource).await;
+    }
+    if in_ceiling {
+        sqlx::query(
+            "INSERT INTO role_permission (role_id, verb, resource) \
+             SELECT r.id, 'invoke', $1 FROM role r JOIN channel_instance c ON c.ceiling_role = r.name WHERE c.id = $2",
+        )
+        .bind(&resource)
+        .bind(API_CHANNEL_INSTANCE)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn set_integration(w: &W, user: PrincipalId, on: bool) {
+    sqlx::query(r#"UPDATE "user" SET integration = $2 WHERE id = $1"#)
+        .bind(user.0)
+        .bind(on)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+fn bound(tool: &str, capability: &str, ext: &str) -> Value {
+    json!({"tool": tool, "bound_task": {"capability": capability, "external_id": ext}})
+}
+
+/// A world with a subject `sam` owning the running `echo` task `Eng-1`, ann flagged as an integration user, and (as `grants` says)
+/// `invoke task_call:echo` on ann and in the ceiling.
+async fn bound_world(
+    grants: (bool, bool),
+    limits: Option<kubeclaw_coordinator::turn::control::AgentRunLimits>,
+) -> (W, PrincipalId, Uuid) {
+    let w = world_limits(vec![], FULL, true, true, |s| s, limits).await;
+    let sam = insert_user(&w.pool, "sam").await;
+    let task = engagement(&w, sam.0, "echo", "Eng-1", None).await;
+    set_integration(&w, w.ann, true).await;
+    grant_task_call(&w, w.ann, "echo", grants.0, grants.1).await;
+    (w, sam, task)
+}
+
+#[tokio::test]
+async fn a_bound_call_needs_the_task_call_grant() {
+    let _s = SERIAL.lock().await;
+    let (w, _, _) = bound_world((false, false), None).await;
+    let before = rows(&w).await;
+    let quota = count(&w.pool, "SELECT count(*) FROM quota_bucket").await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (403, Some("task_not_permitted")),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        audit(&w, "task_call:echo", "deny").await,
+        1,
+        "the decision is audited"
+    );
+    // Without the grant a task that does not exist gets the same answer: the refusal tells nothing about the task.
+    let unknown = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "No-such-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (unknown.status, unknown.body.clone()),
+        (r.status, r.body.clone()),
+        "identical for an existing and a missing task"
+    );
+    assert_eq!(audit(&w, "task_call:echo", "deny").await, 2);
+    // Granted to the user but not in the channel's ceiling: the same refusal.
+    grant_task_call(&w, w.ann, "echo", true, false).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (403, Some("task_not_permitted")),
+        "{}",
+        r.body
+    );
+    assert_eq!(audit(&w, "task_call:echo", "deny").await, 3);
+    assert_eq!(rows(&w).await, before, "nothing written");
+    assert_eq!(
+        count(&w.pool, "SELECT count(*) FROM quota_bucket").await,
+        quota,
+        "nothing spent"
+    );
+    // Twin: in the ceiling too.
+    grant_task_call(&w, w.ann, "echo", false, true).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(audit(&w, "task_call:echo", "allow").await, 1);
+}
+
+#[tokio::test]
+async fn another_users_task_needs_an_integration_user() {
+    let _s = SERIAL.lock().await;
+    let (w, _, _) = bound_world((true, true), None).await;
+    set_integration(&w, w.ann, false).await;
+    let before = rows(&w).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (403, Some("task_not_permitted")),
+        "{}",
+        r.body
+    );
+    assert_eq!(rows(&w).await, before, "nothing written");
+    // Her own task needs no flag.
+    engagement(&w, w.ann.0, "echo", "Own-1", None).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Own-1"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.body["subject"], json!({"id": w.ann.0}));
+    // Twin: flagged, another user's task.
+    set_integration(&w, w.ann, true).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_missing_or_ended_task_is_one_404() {
+    let _s = SERIAL.lock().await;
+    let (w, sam, _) = bound_world((true, true), None).await;
+    let cancelled = engagement(&w, sam.0, "echo", "Gone-1", None).await;
+    kubeclaw_store::task::cancel_task_as(
+        &w.pool,
+        kubeclaw_store::task::TaskId(cancelled),
+        sam,
+        "test",
+    )
+    .await
+    .unwrap();
+    engagement(&w, sam.0, "other", "Other-1", None).await;
+    let job = engagement(&w, sam.0, "echo", "Job-1", None).await;
+    sqlx::query("UPDATE task SET source = 'job', external_id = 'job:' || id, external_key = 'job:' || id WHERE id = $1")
+        .bind(job)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    engagement(
+        &w,
+        kubeclaw_store::ANONYMOUS_PRINCIPAL,
+        "echo",
+        "Anon-1",
+        None,
+    )
+    .await;
+    let before = rows(&w).await;
+    let mut messages = Vec::new();
+    for ext in ["No-such-1", "Gone-1", "Other-1", "Job-1", "Anon-1"] {
+        let r = call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", ext),
+            Some("k-404"),
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.code(), r.body["field"].as_str()),
+            (404, Some("not_found"), Some("bound_task")),
+            "{ext}: {}",
+            r.body
+        );
+        messages.push(r.body["message"].clone());
+    }
+    assert!(
+        messages.iter().all(|m| *m == messages[0]),
+        "one text: {messages:?}"
+    );
+    assert_eq!(rows(&w).await.0, before.0, "no run");
+    assert_eq!(rows(&w).await.1, before.1, "no task");
+    // The same key against a running task: the key was not burned.
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        Some("k-404"),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_bound_call_runs_under_the_tasks_scope() {
+    let _s = SERIAL.lock().await;
+    let (w, sam, _) = bound_world((true, true), None).await;
+    let scope = json!({"targets": [{"host": "h0.example.com", "ports": [443]}]});
+    let scoped = engagement(&w, sam.0, "echo", "Scoped-1", Some(scope)).await;
+    let id = ann_calls(&w, bound("plain", "echo", "Scoped-1")).await;
+    execute(&w.deps).await;
+    assert_eq!(status_of(&w.pool, id).await, "completed");
+    let claims = w.jobs.scopes_for("plain");
+    assert!(
+        matches!(claims.last(), Some(kubeclaw_broker::ScopeClaim::Scoped { root, .. }) if *root == scoped),
+        "{claims:?}"
+    );
+    // Twin: the same call unbound runs unscoped.
+    let id = ann_calls(&w, json!({"tool": "plain"})).await;
+    execute(&w.deps).await;
+    assert_eq!(status_of(&w.pool, id).await, "completed");
+    assert!(matches!(
+        w.jobs.scopes_for("plain").last(),
+        Some(kubeclaw_broker::ScopeClaim::Unscoped)
+    ));
+    assert_eq!(*w.llm.requests.lock().unwrap(), 0);
+}
+
+async fn exhausted(w: &W, user: PrincipalId, kind: &str) {
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES ($1, NULL, $2, 0, 1, 0, now())",
+    )
+    .bind(user.0)
+    .bind(kind)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_bound_call_charges_the_subject_not_the_key_user() {
+    let _s = SERIAL.lock().await;
+    for kind in ["agent_run", "task_create"] {
+        // The subject's bucket is empty: the bound call is refused, the key user's own call is not.
+        let (w, sam, _) = bound_world((true, true), None).await;
+        exhausted(&w, sam, kind).await;
+        let r = call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", "Eng-1"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.code()),
+            (429, Some("quota_exceeded")),
+            "{kind}: {}",
+            r.body
+        );
+        assert_eq!(
+            call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None)
+                .await
+                .status,
+            202,
+            "{kind}"
+        );
+        // Twin: the key user's bucket is empty: the bound call goes through (charged to the subject), her own call does not.
+        let (w, _, _) = bound_world((true, true), None).await;
+        exhausted(&w, w.ann, kind).await;
+        assert_eq!(
+            call(
+                &w,
+                &w.ann_token.clone(),
+                bound("plain", "echo", "Eng-1"),
+                None
+            )
+            .await
+            .status,
+            202,
+            "{kind}"
+        );
+        let r = call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (429, Some("quota_exceeded")),
+            "{kind}: {}",
+            r.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_api_cap_counts_a_bound_call_for_its_subject() {
+    let _s = SERIAL.lock().await;
+    let limits = kubeclaw_coordinator::turn::control::AgentRunLimits {
+        api_max_per_principal: 1,
+        ..Default::default()
+    };
+    let (w, _, _) = bound_world((true, true), Some(limits)).await;
+    let sue = insert_user(&w.pool, "sue").await;
+    engagement(&w, sue.0, "echo", "Sue-1", None).await;
+    assert_eq!(
+        call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", "Eng-1"),
+            None
+        )
+        .await
+        .status,
+        202
+    );
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (429, Some("too_many_runs")),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        call(
+            &w,
+            &w.ann_token.clone(),
+            bound("plain", "echo", "Sue-1"),
+            None
+        )
+        .await
+        .status,
+        202,
+        "another subject"
+    );
+    assert_eq!(
+        call(&w, &w.ann_token.clone(), json!({"tool": "plain"}), None)
+            .await
+            .status,
+        202,
+        "the key user's own cap"
+    );
+}
+
+/// Parks a bound gated call and returns its id and the pending approval's id and arguments digest.
+async fn parked_bound_call(w: &W, ext: &str) -> (Uuid, String, String) {
+    let mut body = bound("reg_gated", "echo", ext);
+    body["approvals"] = json!(true);
+    let id = ann_calls(w, body).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.deps))
+        .await
+        .expect("the agent pass must not hang");
+    let parked = tokio::time::timeout(WAIT, async {
+        loop {
+            let r = get_call(w, &w.ann_token.clone(), id).await;
+            if r.body["status"] == "waiting" {
+                return r.body;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the call never parked");
+    let approval = parked["pending_approval_id"].as_str().unwrap().to_string();
+    let sha: String =
+        sqlx::query_scalar("SELECT arguments_sha256 FROM approval_request WHERE id = $1::uuid")
+            .bind(&approval)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    (id, approval, sha)
+}
+
+async fn approve(w: &W, approval: &str, sha: &str) {
+    let r = send(
+        w,
+        Some(&w.ann_token.clone()),
+        Method::POST,
+        &format!("/v1/approvals/{approval}/decision"),
+        Some(json!({"decision": "approve", "arguments_sha256": sha})),
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_bound_call_stops_when_its_task_ends() {
+    let _s = SERIAL.lock().await;
+    let (w, sam, task) = bound_world((true, true), None).await;
+    engagement(&w, sam.0, "echo", "Eng-2", None).await;
+    let (stopped, approval, sha) = parked_bound_call(&w, "Eng-1").await;
+    let (twin, twin_approval, twin_sha) = parked_bound_call(&w, "Eng-2").await;
+    kubeclaw_store::task::cancel_task_as(&w.pool, kubeclaw_store::task::TaskId(task), sam, "test")
+        .await
+        .unwrap();
+    approve(&w, &approval, &sha).await;
+    approve(&w, &twin_approval, &twin_sha).await;
+    execute(&w.deps).await;
+    let ended = get_call(&w, &w.ann_token.clone(), stopped).await.body;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert!(
+        ended["result"]
+            .as_str()
+            .is_some_and(|t| t.contains(kubeclaw_coordinator::task::agent::BOUND_TASK_ENDED_TEXT)),
+        "{ended}"
+    );
+    assert_eq!(
+        w.jobs.job_ids_for("reg_gated").len(),
+        1,
+        "only the twin's Job ran"
+    );
+    assert_eq!(
+        get_call(&w, &w.ann_token.clone(), twin).await.body["status"],
+        "completed"
+    );
+}
+
+#[tokio::test]
+async fn a_replay_returns_the_first_call_whatever_task_it_names() {
+    let _s = SERIAL.lock().await;
+    let (w, sam, _) = bound_world((true, true), None).await;
+    engagement(&w, sam.0, "echo", "Eng-2", None).await;
+    let first = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "Eng-1"),
+        Some("k-replay"),
+    )
+    .await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    for body in [bound("plain", "echo", "Eng-2"), json!({"tool": "plain"})] {
+        let again = call(&w, &w.ann_token.clone(), body, Some("k-replay")).await;
+        assert_eq!(again.status, 200, "{}", again.body);
+        assert_eq!(again.body["id"], first.body["id"]);
+        assert_eq!(again.body["bound_task"]["external_id"], "Eng-1");
+    }
+}
+
+#[tokio::test]
+async fn the_views_name_the_bound_task_and_the_subject() {
+    let _s = SERIAL.lock().await;
+    let (w, sam, _) = bound_world((true, true), None).await;
+    let r = call(
+        &w,
+        &w.ann_token.clone(),
+        bound("plain", "echo", "eng-1"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let want_task = json!({"capability": "echo", "external_id": "Eng-1"});
+    assert_eq!(
+        (r.body["bound_task"].clone(), r.body["subject"].clone()),
+        (want_task.clone(), json!({"id": sam.0}))
+    );
+    let id: Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+    let got = get_call(&w, &w.ann_token.clone(), id).await.body;
+    assert_eq!(
+        (got["bound_task"].clone(), got["subject"].clone()),
+        (want_task.clone(), json!({"id": sam.0}))
+    );
+    assert!(
+        !got.to_string().contains("\"sam\""),
+        "never the subject's username: {got}"
+    );
+    let list = send(
+        &w,
+        Some(&w.ann_token.clone()),
+        Method::GET,
+        "/v1/tool-calls",
+        None,
+        &[],
+    )
+    .await
+    .body;
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id.to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (item["bound_task"].clone(), item["subject"].clone()),
+        (want_task, json!({"id": sam.0}))
+    );
+    let subject: Option<Uuid> =
+        sqlx::query_scalar("SELECT subject_principal FROM agent_run WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(subject, Some(sam.0));
+    let audit_row: String = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE resource = $1 AND reason LIKE 'task created%'",
+    )
+    .bind(format!("task:{id}"))
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(
+        audit_row.starts_with("task created (bound to task ")
+            && audit_row.contains(&format!("subject {}", sam.0)),
+        "{audit_row}"
+    );
+}
+
+#[tokio::test]
+async fn a_running_bound_call_is_stopped_when_its_task_ends() {
+    let _s = SERIAL.lock().await;
+    let (w, sam, task) = bound_world((true, true), None).await;
+    let id = ann_calls(&w, bound("slow", "echo", "Eng-1")).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.deps))
+        .await
+        .expect("the agent pass must not hang");
+    // The Job is in flight (held for SLOW_HOLD): the watcher, not the start check, must see the task end.
+    tokio::time::timeout(WAIT, async {
+        while w.jobs.job_ids_for("slow").is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the Job never started");
+    kubeclaw_store::task::cancel_task_as(&w.pool, kubeclaw_store::task::TaskId(task), sam, "test")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(WAIT, w.deps.background.wait_agents_idle())
+        .await
+        .expect("the run stops");
+    assert!(
+        started.elapsed() < SLOW_HOLD,
+        "stopped by the watcher, not by the Job's end"
+    );
+    let ended = get_call(&w, &w.ann_token.clone(), id).await.body;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert!(
+        ended["result"]
+            .as_str()
+            .is_some_and(|t| t.contains(kubeclaw_coordinator::task::agent::BOUND_TASK_ENDED_TEXT)),
+        "{ended}"
+    );
 }

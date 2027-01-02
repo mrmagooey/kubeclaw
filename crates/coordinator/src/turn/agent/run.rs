@@ -64,6 +64,39 @@ pub const MAX_RUN_APPROVALS: i32 = 10;
 pub const SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 /// The user line of the one tool-less call that ends a run by context or iteration limit (Q10).
 pub const FINAL_REPORT_LINE: &str = "kubeclaw-subagent-v1: context limit reached; report what you have found so far";
+/// A run's last this-many model calls that can use tools carry [`calls_left_note`] in their system prompt.
+pub const CALLS_LEFT_NOTE_FROM: usize = 3;
+
+/// The fixed core line that ends the system prompt of a run's call when `left` (tool-capable calls left, this one included) is at most
+/// [`CALLS_LEFT_NOTE_FROM`]; `None` otherwise. It rides the system prompt of that call only and is never stored.
+pub fn calls_left_note(left: usize) -> Option<String> {
+    match left {
+        0 => None,
+        1 => Some(format!(
+            "{SYSTEM_PREFIX}: this is the last model call in this run that can use tools. The next call has no tools and asks for your report, \
+so save anything you need to keep with your tools now."
+        )),
+        n if n <= CALLS_LEFT_NOTE_FROM => Some(format!(
+            "{SYSTEM_PREFIX}: {n} model calls with tools are left in this run, this one included. After the last one the run makes one final \
+call without tools for your report, so save anything you need to keep with your tools before then."
+        )),
+        _ => None,
+    }
+}
+
+/// Whether a run of this profile gets [`calls_left_note`]: every run but a direct tool call (answered by no model).
+fn note_applies(profile_name: &str) -> bool {
+    profile_name != kubeclaw_store::agent_run::TOOL_CALL_PROFILE
+}
+
+/// The system prompt of one tool-capable call: `system` with [`calls_left_note`] appended when it applies.
+fn call_system(system: &str, left: usize, adm: &AgentAdmission) -> String {
+    match calls_left_note(left).filter(|_| note_applies(&adm.profile.name)) {
+        Some(note) => format!("{system}\n\n{note}"),
+        None => system.to_string(),
+    }
+}
+
 /// The longest report text, in characters (4.6).
 pub const MAX_RESULT_CHARS: usize = 16_000;
 /// The most `resource_link` blocks a result forwards (Q13).
@@ -729,6 +762,11 @@ fn assistant_content(thinking: Vec<Value>, text: &str, calls: &[ModelCall]) -> V
     json!(blocks)
 }
 
+/// A run's output-token limit: the profile's `max_output_tokens`, never above the coordinator's.
+fn run_max_out(deps: &TurnDeps, adm: &AgentAdmission) -> u32 {
+    adm.profile.max_output_tokens.and_then(|n| u32::try_from(n).ok()).map_or(deps.max_output_tokens, |n| n.min(deps.max_output_tokens))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     deps: &TurnDeps,
@@ -748,11 +786,7 @@ async fn drive(
 ) -> (RunStatus, String) {
     let system = format!("{CORE_PROMPT}\n\n{}", adm.profile.system_prompt);
     let model = adm.profile.model.clone().unwrap_or_else(|| deps.model.clone());
-    let max_out = adm
-        .profile
-        .max_output_tokens
-        .and_then(|n| u32::try_from(n).ok())
-        .map_or(deps.max_output_tokens, |n| n.min(deps.max_output_tokens));
+    let max_out = run_max_out(deps, adm);
     // Subagent thinking S2: resolved from the run's SNAPSHOT profile at every execution start (first start and each resume).
     let (run_budget, dropped) = super::resolve_run_thinking(adm.profile.thinking_budget_tokens, deps.thinking_budget, max_out);
     match dropped {
@@ -838,8 +872,9 @@ async fn drive(
     for iteration in first..max_iterations {
         state.iterations = i32::try_from(iteration + 1).unwrap_or(i32::MAX);
         publish(shared, state, trail);
+        let call_sys = call_system(&system, max_iterations - iteration, adm);
         let mut call_budget = call_thinking(state, run_budget);
-        let (mut rendered, mut estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system, call_budget.is_some());
+        let (mut rendered, mut estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &call_sys, call_budget.is_some());
         // T8: at the trigger the run compacts (at most MAX_RUN_COMPACTIONS), re-estimating after each; anything that cannot is today's report.
         while estimate >= limit {
             let previous = estimate;
@@ -856,13 +891,13 @@ async fn drive(
             }
             // Re-decided: a compaction reloads the rows (the loop now starts at the summary).
             call_budget = call_thinking(state, run_budget);
-            (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system, call_budget.is_some());
+            (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &call_sys, call_budget.is_some());
             // No progress (a summary as large as what it replaced): compacting again would only burn summariser calls up to the cap.
             if estimate >= limit && estimate >= previous {
                 return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted, deadline).await;
             }
         }
-        let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
+        let req = CompletionRequest { model: model.clone(), system: Some(call_sys), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
         if let Some(ended) = refused_before_call(deps, adm, state, deadline).await {
             return ended;
         }
@@ -1614,6 +1649,31 @@ mod tests {
         assert_eq!(super::run_iteration_limit(100, 100), 100);
         assert_eq!(super::run_iteration_limit(0, 25), 1);
         assert_eq!(super::run_iteration_limit(1, 1), 1);
+    }
+
+    #[test]
+    fn calls_left_note_table() {
+        for left in [0, 4, 10] {
+            assert_eq!(super::calls_left_note(left), None, "{left}");
+        }
+        for left in 1..=3 {
+            let note = super::calls_left_note(left).unwrap();
+            assert!(note.starts_with(super::SYSTEM_PREFIX), "{note}");
+        }
+        for (left, count) in [(3, "3 model calls"), (2, "2 model calls")] {
+            let note = super::calls_left_note(left).unwrap();
+            assert!(note.contains(count) && note.contains("this one included"), "{note}");
+        }
+        assert!(super::calls_left_note(1).unwrap().contains("last model call"));
+        assert_eq!(super::CALLS_LEFT_NOTE_FROM, 3);
+    }
+
+    #[test]
+    fn the_note_applies_to_every_run_but_a_direct_tool_call() {
+        assert!(!super::note_applies(kubeclaw_store::agent_run::TOOL_CALL_PROFILE));
+        for name in ["general", "researcher", "kubeclaw-tool-calls"] {
+            assert!(super::note_applies(name), "{name}");
+        }
     }
 
     use super::*;

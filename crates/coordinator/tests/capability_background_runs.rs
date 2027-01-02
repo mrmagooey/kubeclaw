@@ -3180,6 +3180,118 @@ async fn start_body_with_an_approvals_key_is_still_unknown_key_400() {
     assert_eq!(run_rows(&w.pool).await, 0);
 }
 
+async fn snapshot_max_iterations(pool: &PgPool, id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT profile_snapshot->>'max_iterations' FROM agent_run WHERE id = $1::uuid",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_background_start_can_lower_max_iterations() {
+    let (w, h) = http_world().await;
+    let mut body = bg_body();
+    body["max_iterations"] = json!(2);
+    let (status, v) = h.post(&h.token(&w), None, &body).await;
+    assert_eq!(status, 202, "{v}");
+    assert_eq!(
+        snapshot_max_iterations(&w.pool, v["id"].as_str().unwrap())
+            .await
+            .as_deref(),
+        Some("2")
+    );
+    // Twin: without it the run keeps the profile's value.
+    let (status, v) = h.start(&w, None).await;
+    assert_eq!(status, 202, "{v}");
+    assert_eq!(
+        snapshot_max_iterations(&w.pool, v["id"].as_str().unwrap())
+            .await
+            .as_deref(),
+        Some("10")
+    );
+}
+
+#[tokio::test]
+async fn max_iterations_above_the_profile_is_a_400_and_starts_nothing() {
+    let (w, h) = http_world().await;
+    bucket(&w, "agent_run", 5).await;
+    bucket(&w, "task_create", 5).await;
+    let nested_before = parent_nested_calls(&w).await;
+    let mut body = bg_body();
+    body["max_iterations"] = json!(11);
+    let (status, v) = h.post(&h.token(&w), Some("k"), &body).await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "invalid_max_iterations: max_iterations is above this profile's limit"
+    );
+    assert_eq!(run_rows(&w.pool).await, 0);
+    assert_eq!(
+        denies(&w).await,
+        vec![(
+            "agent:general".to_string(),
+            "invalid_max_iterations".to_string()
+        )],
+        "one deny row, with the refusal's code"
+    );
+    // Nothing was spent: the parent's nested-call budget and both quota buckets are untouched.
+    assert_eq!(parent_nested_calls(&w).await, nested_before);
+    assert_eq!(
+        (
+            tokens(&w, "agent_run").await,
+            tokens(&w, "task_create").await
+        ),
+        (5.0, 5.0)
+    );
+    // The key was not burned: the same key with a value within the limit starts the run.
+    body["max_iterations"] = json!(10);
+    let (status, v) = h.post(&h.token(&w), Some("k"), &body).await;
+    assert_eq!(status, 202, "{v}");
+}
+
+#[tokio::test]
+async fn a_malformed_max_iterations_is_a_400_invalid_max_iterations() {
+    let (w, h) = http_world().await;
+    for bad in [json!(0), json!("2")] {
+        let mut body = bg_body();
+        body["max_iterations"] = bad.clone();
+        let (status, v) = h.post(&h.token(&w), None, &body).await;
+        assert_eq!(status, 400, "{bad}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "invalid_max_iterations: max_iterations must be an integer from 1 to 100",
+            "{bad}"
+        );
+    }
+    assert_eq!(run_rows(&w.pool).await, 0);
+    // One deny row: the second identical refusal falls in the audit dedup window.
+    assert_eq!(
+        denies(&w).await,
+        vec![(
+            "agent-runs".to_string(),
+            "invalid_max_iterations".to_string()
+        )]
+    );
+    // A foreground (Turn token) body cannot carry it.
+    let token = turn_token(&w, &h, "capability:echo", None).await;
+    let (status, v) = h
+        .post(
+            &token,
+            None,
+            &json!({"profile": "general", "task": "scan", "max_iterations": 2}),
+        )
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "invalid_request_error: max_iterations needs background: true"
+    );
+}
+
 #[tokio::test]
 async fn gateway_start_reads_the_live_manifest() {
     let (w, h) = http_world().await;

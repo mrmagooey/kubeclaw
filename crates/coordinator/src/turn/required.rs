@@ -125,6 +125,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 

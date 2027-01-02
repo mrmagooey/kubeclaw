@@ -258,7 +258,7 @@ These recur across scenarios and are the strongest candidates for core work.
   - (medium) No audit of target/arguments at Job spawn; profile-bound traffic bypasses broker audit.
   - (medium) Job progress notes and the output spill exist (cross-cutting #5, `background.reporting`); no partial results.
   - (medium) `NET_RAW` needs a PSA `privileged` (or exempt) namespace; only `NET_RAW` allowed.
-  - (low) Profile bindings load at startup only; runtime `NET_RAW`/ping untested in e2e.
+  - (low) Profile bindings reload on change (last valid version kept); runtime `NET_RAW`/ping untested in e2e.
 - **Docs:** no "authorised scan" recipe; whether tool arguments are audited is unstated; PSA implication missing from the
   tool author walkthrough.
 - **External systems:** nmap image and wrapper with target validation; scope/engagement record; operator NetworkPolicy

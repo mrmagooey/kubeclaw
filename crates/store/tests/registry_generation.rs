@@ -32,6 +32,7 @@ fn a_tool(name: &str, volumes: Vec<VolumeDecl>) -> ToolManifest {
         shm_mib: None,
         exec: None,
         volumes,
+        network: None,
     }
 }
 

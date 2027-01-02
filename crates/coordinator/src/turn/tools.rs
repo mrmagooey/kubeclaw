@@ -102,6 +102,16 @@ macro_rules! user_bail {
 }
 pub(crate) use {user_bail, user_err};
 
+/// Why a call to a `kubeclaw/` built-in the turn did not offer is refused (`<tool> is not offered on this turn: <reason>`); the
+/// sandbox tool's reasons are in `turn::sandbox`. Never names a profile or a grant.
+pub const AGENT_NO_BACKGROUND_IN_RUN: &str = "a run cannot start a background run";
+pub const AGENT_NO_NESTING: &str = "this run may not start subagents";
+/// Covers every other cause alike (the tool not granted, no profile you may use, no profile allowing that mode or model).
+pub const AGENT_NONE_AVAILABLE: &str = "no agent is available to you here";
+pub const BUILTIN_NOT_IN_KIND: &str = "it is not available in this kind of turn";
+pub const BUILTIN_NOT_IN_RUNS: &str = "built-in tools are not offered in agent runs";
+pub const BUILTIN_NOT_PERMITTED: &str = "you may not use it here";
+
 /// A coordinator built-in tool (architecture §7 step 6 amendment):
 /// `kubeclaw/schedule_turn` is never a `tool_manifest` row -- that schema
 /// rejects `/` in names -- but the model must still be able to see and call
@@ -636,6 +646,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 shm_mib,
                 exec_text,
                 volumes_text,
+                network,
             }| {
                 // A value that is not JSON reads as Null, which `tool_gates_from_db` turns into (gated, serial) with a WARN.
                 let (requires_approval, parallel_safe) = kubeclaw_store::registry::tool_gates_from_db(
@@ -680,6 +691,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     &name,
                     volumes_text.and_then(|t| serde_json::from_str(&t).ok()),
                 );
+                let network = kubeclaw_store::registry::tool_network_from_db(&name, network.as_deref());
                 Ok(ToolManifestRow {
                     exec,
                     sandbox: None,
@@ -702,6 +714,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     identity_claims,
                     background_deadline_seconds,
                     background_reporting,
+                    network,
                 })
             },
         )
@@ -1316,6 +1329,7 @@ mod description_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -1567,6 +1581,7 @@ mod loader_tests {
             shm_mib: None,
             exec: None,
             volumes: vec![],
+            network: None,
         }
     }
 
@@ -2015,6 +2030,7 @@ mod parallel_eligible_tests {
                 run_as: None,
                 shm_mib: None,
                 exec: None,
+                network: None,
             }),
             args_check: ToolArgsCheck::default(),
             output_check: ToolArgsCheck::default(),
@@ -2071,8 +2087,8 @@ mod parallel_eligible_tests {
         // (gate, whether this gate lets an otherwise eligible registry call through)
         vec![
             (EgressGate::Unbound, true),
-            (EgressGate::Bound { profile: "p".into(), requires_approval: false }, true),
-            (EgressGate::Bound { profile: "p".into(), requires_approval: true }, false),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: false, posture: "x".into() }, true),
+            (EgressGate::Bound { profile: "p".into(), requires_approval: true, posture: "x".into() }, false),
             (EgressGate::ImageMismatch { profile: "p".into() }, false),
         ]
     }

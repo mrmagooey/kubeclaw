@@ -341,6 +341,7 @@ fn invocation() -> ToolInvocation {
         mounts: vec![],
         job_id: None,
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        egress_admitted: None,
     }
 }
 
@@ -899,6 +900,7 @@ async fn seed_busy(w: &W, sandbox: &str, task: Option<Uuid>) -> (store::WarmRow,
             mounts: Vec::new(),
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -1805,6 +1807,7 @@ async fn a_live_holder_of_the_same_key_loops_back_to_claim_instead_of_failing() 
             }],
             // unscoped: warm pod spec fixture
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         },
         WarmPhase::Running,
         chrono::Utc::now(),
@@ -2262,7 +2265,14 @@ async fn a_conversation_warm_sandbox_with_volumes_is_refused_and_creates_nothing
         run_in(&w, ctx_of(&w, Some(task)).await).await;
         // `SandboxEntry::from_manifest` rejects the pair, so the tool is not even offered and dispatch is never reached; this pins the
         // fail-closed result only. The dispatch guard behind it (defence in depth) cannot be reached through an entry that cannot exist.
-        assert_eq!(seen(&w, id), "unknown tool kubeclaw/sandbox_exec", "{id}");
+        assert_eq!(
+            seen(&w, id),
+            format!(
+                "kubeclaw/sandbox_exec is not offered on this turn: {}",
+                kubeclaw_coordinator::turn::sandbox::SANDBOX_NOT_IN_RUN
+            ),
+            "{id}"
+        );
     }
     assert_eq!(w.jobs.warm_starts(), 0);
     assert!(w.jobs.pvc_names().is_empty());

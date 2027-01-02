@@ -1522,8 +1522,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("629. **")),
-        "unexpected risk 629: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-549 in docs_governance.rs, 550-562 in docs_task_target_scope.rs, 563-569 in docs_security_fixes.rs, 570-575 in docs_token_binding.rs, 576-581 in docs_task_budgets.rs, 582-586 in docs_guard_coverage.rs, 587-591 in docs_task_state_visibility.rs, 592 in docs_secret_channel_gate.rs, 593 in docs_speaker_labels_summaries.rs, 594-597 in docs_broker_resilience.rs, 598 in docs_guard_rewrite_rejudge.rs, 599 in docs_scoped_egress_bound.rs, 600-602 in docs_schedule_controls.rs, 603-604 in docs_task_listing.rs, 605-608 in docs_capability_notices.rs, 609-610 in docs_self_cancel.rs, 611-612 in docs_cancel_events.rs, 613 in docs_nested_result_guards.rs, 614 in docs_hook_scope_own_runs.rs, 615-616 in docs_tool_result_ids_round_trip.rs, 617 in docs_tool_result_filtered_flag.rs, 618-628 in docs_run_file_export.rs)"
+        !doc.lines().any(|l| l.starts_with("638. **")),
+        "unexpected risk 638: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-549 in docs_governance.rs, 550-562 in docs_task_target_scope.rs, 563-569 in docs_security_fixes.rs, 570-575 in docs_token_binding.rs, 576-581 in docs_task_budgets.rs, 582-586 in docs_guard_coverage.rs, 587-591 in docs_task_state_visibility.rs, 592 in docs_secret_channel_gate.rs, 593 in docs_speaker_labels_summaries.rs, 594-597 in docs_broker_resilience.rs, 598 in docs_guard_rewrite_rejudge.rs, 599 in docs_scoped_egress_bound.rs, 600-602 in docs_schedule_controls.rs, 603-604 in docs_task_listing.rs, 605-608 in docs_capability_notices.rs, 609-610 in docs_self_cancel.rs, 611-612 in docs_cancel_events.rs, 613 in docs_nested_result_guards.rs, 614 in docs_hook_scope_own_runs.rs, 615-616 in docs_tool_result_ids_round_trip.rs, 617 in docs_tool_result_filtered_flag.rs, 618-628 in docs_run_file_export.rs, 629-631 in docs_egress_profiles.rs, 632 in docs_governance.rs, 633-637 in docs_task_bound_tool_calls.rs)"
     );
 }
 
@@ -5908,4 +5908,92 @@ fn e2e_manifests_point_the_exports_component_at_the_garage_fixture() {
     // The production overlay carries none of it.
     let prod = kustomize("deploy/overlays/production");
     assert!(!prod.contains("KUBECLAW_EXPORTS") && !prod.contains("kubeclaw-garage"));
+}
+
+// The e2e layers `e2e/with-hubble/*` (harness_layer_dir): each e2e overlay plus the Cilium flow reader, and nothing else.
+#[test]
+fn the_with_hubble_layers_add_only_the_flow_reader_to_each_e2e_overlay() {
+    for overlay in [
+        "manifests",
+        "manifests-replicas",
+        "manifests-ha",
+        "manifests-envoy",
+    ] {
+        let bare = yaml_docs(&kustomize(&format!("e2e/{overlay}")));
+        let layer = yaml_docs(&kustomize(&format!("e2e/with-hubble/{overlay}")));
+        let (bare_keys, layer_keys) = (object_keys(&bare), object_keys(&layer));
+        assert!(
+            bare_keys.is_subset(&layer_keys),
+            "{overlay}: the layer drops objects of the overlay"
+        );
+        let added: std::collections::BTreeSet<String> =
+            layer_keys.difference(&bare_keys).cloned().collect();
+        let want: std::collections::BTreeSet<String> = [
+            "Namespace/kubeclaw-flow-reader",
+            "ServiceAccount/kubeclaw-flow-reader",
+            "Role/kubeclaw-flow-reader",
+            "RoleBinding/kubeclaw-flow-reader",
+            "DaemonSet/kubeclaw-flow-reader",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(added, want, "{overlay}");
+        // The reader runs the e2e build, in its own namespace; the install stays in kubeclaw-e2e.
+        let ds = find_obj(&layer, "DaemonSet", "kubeclaw-flow-reader");
+        assert_eq!(
+            ds["metadata"]["namespace"].as_str(),
+            Some("kubeclaw-flow-reader"),
+            "{overlay}"
+        );
+        assert_eq!(
+            pod_spec(&ds)["containers"][0]["image"].as_str(),
+            Some("kubeclaw-flow-reader:e2e"),
+            "{overlay}"
+        );
+        let coordinator = find_obj(&layer, "Deployment", "coordinator");
+        assert_eq!(
+            coordinator["metadata"]["namespace"].as_str(),
+            Some("kubeclaw-e2e"),
+            "{overlay}"
+        );
+        assert_eq!(
+            find_obj(&layer, "Role", "kubeclaw-flow-reader")["metadata"]["namespace"].as_str(),
+            Some("kubeclaw-e2e"),
+            "{overlay}"
+        );
+        let env = pod_spec(&coordinator)["containers"][0]["env"].clone();
+        assert!(
+            env.as_sequence()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"].as_str() == Some("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT")),
+            "{overlay}: the coordinator lacks the reader's service account"
+        );
+        let ingress = find_obj(&layer, "NetworkPolicy", "coordinator-gateway-ingress");
+        let opens_9003 = ingress["spec"]["ingress"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|r| {
+                r["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                    .as_str()
+                    == Some("kubeclaw-flow-reader")
+                    && r["ports"][0]["port"].as_i64() == Some(9003)
+            });
+        assert!(
+            opens_9003,
+            "{overlay}: no ingress rule for the reader on 9003"
+        );
+        // Nothing else about the bare overlay's coordinator changed: the same replicas and strategy.
+        let bare_c = find_obj(&bare, "Deployment", "coordinator");
+        assert_eq!(
+            bare_c["spec"]["replicas"], coordinator["spec"]["replicas"],
+            "{overlay}"
+        );
+        assert_eq!(
+            bare_c["spec"]["strategy"], coordinator["spec"]["strategy"],
+            "{overlay}"
+        );
+    }
 }

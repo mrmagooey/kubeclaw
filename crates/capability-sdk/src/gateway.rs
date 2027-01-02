@@ -693,6 +693,9 @@ pub struct StartRun {
     /// Derive it from the task's external id and the step, for example `format!("{external_id}:{step}")`: a retry with the same
     /// key returns the same run instead of starting another.
     pub idempotency_key: Option<String>,
+    /// Lowers the profile's model-call limit for this run, 1 to 100 (sent only when set). A value above the profile's limit is
+    /// refused with `invalid_max_iterations` ([`GatewayError::Refused`]); it can never raise the limit.
+    pub max_iterations: Option<u32>,
 }
 
 /// The parent task of a run.
@@ -702,6 +705,17 @@ pub struct ParentTaskRef {
     pub id: String,
     /// The task's external id (the capability's own).
     pub external_id: String,
+}
+
+/// How a run's most recent approval request that is no longer pending ended ([`RunView::last_approval`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LastApproval {
+    /// The approval request's id.
+    pub id: String,
+    /// `approved`, `denied`, `expired`, `cancelled`, or `refused` (the park was refused by a limit).
+    pub outcome: String,
+    /// When it was decided, or when it expired (RFC 3339).
+    pub decided_at: String,
 }
 
 /// The run view. Unknown fields are kept in `extra`, so a newer coordinator never breaks an older SDK.
@@ -752,6 +766,10 @@ pub struct RunView {
     /// The approval a `waiting` run is parked on (the user decides it; the engine never can). `None` unless `status` is `waiting`.
     #[serde(default)]
     pub pending_approval_id: Option<String>,
+    /// How the run's most recent approval request that is no longer pending ended; `None` when there is none (or the coordinator is
+    /// older than this field).
+    #[serde(default)]
+    pub last_approval: Option<LastApproval>,
     /// Fields this SDK version does not know.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -852,6 +870,9 @@ impl AgentRuns {
         }
         if let Some(s) = req.deadline_seconds {
             body["deadline_seconds"] = json!(s);
+        }
+        if let Some(n) = req.max_iterations {
+            body["max_iterations"] = json!(n);
         }
         let mut builder = self.http.post(self.url("")).json(&body);
         if let Some(key) = &req.idempotency_key {

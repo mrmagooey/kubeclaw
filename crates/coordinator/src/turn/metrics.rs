@@ -112,6 +112,15 @@ pub fn tool_identity(visible: &[VisibleTool], name: &str) -> (String, ToolSource
     }
 }
 
+/// The capability a visible tool belongs to (the `capability` label of `kubeclaw_tool_call_seconds`); empty for any other source or a
+/// name not in the list.
+pub fn capability_of<'a>(visible: &'a [VisibleTool], name: &str) -> &'a str {
+    match visible.iter().find(|t| t.name == name).map(|t| &t.source) {
+        Some(ToolSource::Capability { capability, .. }) => &capability.name,
+        _ => "",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ToolEntry {
     name: String,
@@ -293,6 +302,8 @@ const TURN_BUCKETS: &[f64] = &[0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.
 const LLM_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 /// Speech calls last seconds, bounded by the 120 s transcription timeout.
 const AUDIO_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0];
+/// Tool calls span milliseconds (a built-in) to minutes (a Job, or a wait for an approval).
+const TOOL_BUCKETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0];
 
 static TURNS: CounterVec = CounterVec::new(
     "kubeclaw_turns_total",
@@ -395,6 +406,12 @@ static AUDIO_SECONDS: HistogramVec = HistogramVec::new(
     "Duration of a speech request in seconds by operation (stt, tts); a retried request's final observation includes earlier attempts and backoff.",
     &["op"],
     AUDIO_BUCKETS,
+);
+static TOOL_SECONDS: HistogramVec = HistogramVec::new(
+    "kubeclaw_tool_call_seconds",
+    "Duration of a tool call made in a turn or an agent run, from its admission to its result (guard and approval waits included), by source (capability, registry, builtin, sandbox, unknown), capability (the capability name for a capability tool, else empty) and outcome (ok, error, refused, denied, withheld). A nested gateway call is in kubeclaw_gateway_tool_call_seconds.",
+    &["source", "capability", "outcome"],
+    TOOL_BUCKETS,
 );
 
 /// Records one turn execution when dropped, on every exit path (return, `?`, panic, the future being dropped). Created at the
@@ -504,6 +521,16 @@ pub fn record_llm_fallback(from: &str, to: &str, reason: LlmOutcome) {
 /// The fallback counter's current value (tests assert deltas: the static is process-global).
 pub fn llm_fallbacks_total(from: &str, to: &str, reason: &str) -> u64 {
     LLM_FALLBACKS.with(&[from, to, reason]).get()
+}
+
+/// Observes one tool call of a turn or run in `kubeclaw_tool_call_seconds`. `capability` is [`capability_of`] (bounded: a name from the
+/// turn's visible list, which holds only registered capabilities).
+pub fn observe_tool_call(source: ToolSourceLabel, capability: &str, outcome: ToolOutcomeLabel, seconds: f64) {
+    observe_tool_into(&TOOL_SECONDS, source, capability, outcome, seconds);
+}
+
+fn observe_tool_into(hist: &HistogramVec, source: ToolSourceLabel, capability: &str, outcome: ToolOutcomeLabel, seconds: f64) {
+    hist.observe(&[source.as_str(), capability, outcome.as_str()], seconds);
 }
 
 fn record_llm_into(requests: &CounterVec, hist: &HistogramVec, outcome: LlmOutcome, provider: &str, seconds: f64) {
@@ -631,6 +658,7 @@ pub fn render(out: &mut String) {
     LLM_FALLBACKS.render(out);
     AUDIO_REQUESTS.render(out);
     AUDIO_SECONDS.render(out);
+    TOOL_SECONDS.render(out);
     if let Some(control) = CONTROL.get().and_then(Weak::upgrade) {
         render_counts(control.counts(), out);
     }
@@ -837,6 +865,18 @@ mod runtime_tests {
     }
 
     #[test]
+    fn tool_seconds_carry_source_capability_and_outcome() {
+        let secs = HistogramVec::new("t_tool_seconds", "h", &["source", "capability", "outcome"], TOOL_BUCKETS);
+        observe_tool_into(&secs, ToolSourceLabel::Capability, "rag", ToolOutcomeLabel::Ok, 0.2);
+        observe_tool_into(&secs, ToolSourceLabel::Registry, "", ToolOutcomeLabel::Error, 42.0);
+        let count = |series: &str| local(|o| secs.render(o), series);
+        assert_eq!(count("t_tool_seconds_count{source=\"capability\",capability=\"rag\",outcome=\"ok\"}"), 1.0);
+        assert_eq!(count("t_tool_seconds_count{source=\"registry\",capability=\"\",outcome=\"error\"}"), 1.0);
+        assert_eq!(count("t_tool_seconds_bucket{source=\"registry\",capability=\"\",outcome=\"error\",le=\"30\"}"), 0.0);
+        assert_eq!(count("t_tool_seconds_bucket{source=\"registry\",capability=\"\",outcome=\"error\",le=\"60\"}"), 1.0);
+    }
+
+    #[test]
     fn an_audio_timer_records_once_and_an_abandoned_one_records_cancelled() {
         let req = CounterVec::new("a_total", "h", &["op", "outcome"]);
         let secs = HistogramVec::new("a_seconds", "h", &["op"], AUDIO_BUCKETS);
@@ -993,6 +1033,17 @@ mod tests {
             hook_config: Default::default(),
             tool_timeouts: Default::default(),
         }
+    }
+
+    #[test]
+    fn capability_of_names_only_a_capability_source() {
+        let visible = vec![
+            vt("echo__echo", ToolSource::Capability { capability: cap_row(), raw_tool_name: "echo".into() }),
+            vt("b", ToolSource::Builtin(Arc::new(B))),
+        ];
+        assert_eq!(capability_of(&visible, "echo__echo"), "echo");
+        assert_eq!(capability_of(&visible, "b"), "");
+        assert_eq!(capability_of(&visible, "echo__other"), "", "a name not in the list has no capability");
     }
 
     #[test]

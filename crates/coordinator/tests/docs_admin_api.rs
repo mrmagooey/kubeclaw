@@ -670,7 +670,7 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
     let documented = brace_set(&doc[at..], "- **Object.** `");
     assert_eq!(documented, full, "ADMIN-API `/v1/agent-runs` Object vs the production fresh_view keys");
 
-    // The list item is the object without the four keys the GET list section names; derive that omission from the doc too.
+    // The list item is the object without the five keys the GET list section names; derive that omission from the doc too.
     let list = route_section(&doc, "GET", "/v1/agent-runs");
     let tail = list.split("An item is the run object without ").nth(1).expect("the list item sentence");
     let omitted: Set<String> = tail
@@ -682,7 +682,7 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
         .step_by(2)
         .map(String::from)
         .collect();
-    assert_eq!(omitted.len(), 4, "{omitted:?}");
+    assert_eq!(omitted.len(), 5, "{omitted:?}");
     let expected: Set<String> = full.difference(&omitted).cloned().collect();
     assert_eq!(item, expected, "list item keys vs the documented omission");
 }

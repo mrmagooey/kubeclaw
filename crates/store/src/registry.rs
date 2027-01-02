@@ -430,6 +430,41 @@ pub struct ToolManifest {
     /// away so a plain tool reads exactly as before. The admin route validates paths, classes and the read-only rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<crate::volume::VolumeDecl>,
+    /// `network: "profile"` (docs/specs/2026-10-26-v2-egress-profiles.md, amendment 2027-01-01): the tool needs an operator egress
+    /// profile binding, and every call is refused until one names it. Absent = not declared (stored as NULL), serialised away so an
+    /// undeclared tool reads exactly as before. It declares a requirement only: it never says what the pod may reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ToolNetwork>,
+}
+
+/// A tool manifest's declared egress requirement (`tool_manifest.network`). `profile` is the only value: the same word a sandbox
+/// manifest uses for "needs an operator binding under its key; refused without one".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolNetwork {
+    Profile,
+}
+
+impl ToolNetwork {
+    /// The stored and serialised value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolNetwork::Profile => "profile",
+        }
+    }
+}
+
+/// Reads `tool_manifest.network`. NULL is "not declared". `profile` is `Profile`; any other value (a hand edit past the CHECK) is
+/// logged and read as `Profile`: requiring a binding refuses the call, while reading "not declared" would run it silently
+/// unprofiled.
+pub fn tool_network_from_db(tool: &str, v: Option<&str>) -> Option<ToolNetwork> {
+    match v? {
+        "profile" => Some(ToolNetwork::Profile),
+        other => {
+            tracing::warn!(tool = ?tool, value = other, "a tool row carries an unknown network; reading it as profile");
+            Some(ToolNetwork::Profile)
+        }
+    }
 }
 
 /// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
@@ -822,8 +857,8 @@ pub async fn put_tool_guarded(
     let existing = existing.map(|(a, b, _)| (a, b));
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting, parallel_safe, exec, volumes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting, parallel_safe, exec, volumes, network)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -835,7 +870,7 @@ pub async fn put_tool_guarded(
             scratch_mib = EXCLUDED.scratch_mib, run_as_uid = EXCLUDED.run_as_uid,
             run_as_gid = EXCLUDED.run_as_gid, shm_mib = EXCLUDED.shm_mib,
             background_reporting = EXCLUDED.background_reporting, parallel_safe = EXCLUDED.parallel_safe,
-            exec = EXCLUDED.exec, volumes = EXCLUDED.volumes",
+            exec = EXCLUDED.exec, volumes = EXCLUDED.volumes, network = EXCLUDED.network",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -858,6 +893,7 @@ pub async fn put_tool_guarded(
     .bind(m.parallel_safe)
     .bind(&m.exec)
     .bind(&volumes_json)
+    .bind(m.network.map(ToolNetwork::as_str))
     .execute(&mut *tx)
     .await?;
     crate::registry_generation::bump(&mut tx).await?;
@@ -895,6 +931,7 @@ struct ToolRow {
     shm_mib: Option<i32>,
     exec: Option<serde_json::Value>,
     volumes: Option<serde_json::Value>,
+    network: Option<String>,
 }
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -917,6 +954,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         shm_mib,
         exec,
         volumes,
+        network,
     } = row;
     let name_for_volumes = name.clone();
     let (requires_approval, parallel_safe) = tool_gates_from_db(&name, gates);
@@ -960,6 +998,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         shm_mib,
         exec,
         volumes: crate::volume::decls_from_db("tool", &name_for_volumes, volumes),
+        network: tool_network_from_db(&name_for_volumes, network.as_deref()),
     }
 }
 
@@ -996,7 +1035,7 @@ const TOOL_COLUMNS: &str =
     "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, \
      CASE WHEN background_deadline_seconds IS NULL THEN NULL ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds, 'reporting', background_reporting) END AS background, user_services, \
      jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe) AS gates, scratch_mib, \
-     CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib, exec, volumes";
+     CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib, exec, volumes, network";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(
@@ -2404,6 +2443,7 @@ pub struct ToolManifestSqlRow {
     pub shm_mib: Option<i32>,
     pub exec_text: Option<String>,
     pub volumes_text: Option<String>,
+    pub network: Option<String>,
 }
 
 /// Every `tool_manifest` row, JSONB columns fetched cast to `::text` (the coordinator parses them with `serde_json`).
@@ -2427,7 +2467,8 @@ pub async fn load_tool_manifest_sql_rows(
                         ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text AS run_as_text,
                   shm_mib,
                   exec::text AS exec_text,
-                  volumes::text AS volumes_text
+                  volumes::text AS volumes_text,
+                  network
            FROM tool_manifest"#,
     )
     .fetch_all(db)

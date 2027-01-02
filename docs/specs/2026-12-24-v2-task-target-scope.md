@@ -6,6 +6,8 @@ Amended by `docs/specs/2026-12-25-v2-token-binding.md` (TS13: the token types no
 
 Amended by `docs/specs/2026-12-27-v2-scoped-egress-bound.md` (TS33, TS34: a `cidr` target must also lie inside `KUBECLAW_TASK_NETWORK_POLICY_ALLOW_CIDRS`; the scope can narrow at layer 3 too).
 
+Amended by `docs/specs/2027-01-01-v2-task-bound-tool-calls.md` (TS8: the API-key start passes the bound task as `scope_from` for a direct tool call bound to a capability task, else nothing; TS6: a direct tool call bound to a task counts like an agent child row for `target_scope_too_late` while its run row exists; section 3: such a call inherits the task's scope).
+
 ## 1. Context and request
 
 Engines that run security-assessment style work (scans, crawls, probes) are ported into KubeClaw as capabilities. Their long jobs run as capability-started background agent runs, and those runs call tools and sandboxes that open network connections. An engagement names the targets such work may touch. Nothing today ties a task to its targets: the broker decides per catalog entry and per token, never per task, and a pod that carries an operator egress profile can reach whatever that profile's operator-written NetworkPolicy allows, for every task alike.
@@ -50,7 +52,7 @@ Non-goals
 - No per-tool manifest scopes (draft section 6a): deferred to a later step; the matcher, the token claim encoding and the reason set built here are what it will reuse.
 - No catalog `requests` on dynamic-service (`/s/`) rows: services already carry `path_prefix`, and a row column plus a descriptor field is a token format change of its own. A scope's per-target `requests` do apply to `/s/` requests.
 - No rules on CONNECT, `tcp`, `range`, `tunnel` or `verify` entries (draft non-goals); no body, query or header matching; no per-person path grants.
-- No scope on model-started or API-key runs, on conversation turns or on foreground runs; no way to add, change or remove a scope after it is set.
+- No scope on model-started or API-key runs, on conversation turns or on foreground runs (except a direct tool call bound to a scoped capability task, which inherits that task's scope: `docs/specs/2027-01-01-v2-task-bound-tool-calls.md`); no way to add, change or remove a scope after it is set.
 - No allowed-request audit store: refusals are stored (egress events), allowed requests stay in the broker's stderr audit lines.
 - A capability pod's own egress, a model turn on the capability task itself, and the coordinator's own calls are not task-attributable and are not scoped (documented limits, section 12).
 - Host names are not expressible at layer 3: the NetworkPolicy covers address ranges only; host targets are reached by the broker only.

@@ -517,12 +517,14 @@ pub fn sandbox_warnings(
         out.push(format!("network is profile but no egress profile binds {binding}; calls will be refused until one does"));
     }
     if let (true, Some((p, b))) = (m.network == "profile", profiles.binding_for(&binding)) {
-        if b.image != m.image {
+        if !b.binds(&m.image) {
             out.push(format!(
-                "sandbox '{}' is bound to egress profile '{}' with image '{}'; this registration's image differs, so calls fail with an \
-                 image-mismatch error until the registration matches the operator's binding (or the operator updates the profile and \
-                 restarts the coordinator)",
-                m.name, p.name, b.image
+                "sandbox '{}' is bound to egress profile '{}' with {}; this registration's image differs, so calls fail with an \
+                 image-mismatch error until the registration matches the operator's binding (or the operator updates the profiles \
+                 file; a running coordinator picks it up within about a minute)",
+                m.name,
+                p.name,
+                b.describe()
             ));
         }
     }
@@ -585,7 +587,7 @@ pub async fn put_sandbox_route(
         "admin sandbox put"
     );
     let total = sandbox::count(&state.pool).await.map_err(|_| AdminError::internal())?;
-    let mut warnings = sandbox_warnings(&manifest, total, state.tool_scratch_max_mib, &state.egress_profiles);
+    let mut warnings = sandbox_warnings(&manifest, total, state.tool_scratch_max_mib, &state.egress_profiles.snapshot());
     // A sandbox's credentials reach the broker exactly like a tool's (`SandboxEntry::job_row`), so the model-credential warning applies.
     warnings.extend(validation::llm_credential_warnings("sandbox", &manifest.name, &manifest.credentials, &state.llm_credential_ids));
     let stored = sandbox::get(&state.pool, &manifest.name)

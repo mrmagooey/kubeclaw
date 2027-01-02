@@ -306,6 +306,7 @@ crates/coordinator/src/turn/tools.rs egress_events
 # egress_cni.rs: the optional Cilium flow reader (deploy/components/hubble-egress) posts policy drops as source cni; listed and tagged (E3).
 crates/flow-reader/* egress_cni
 deploy/components/hubble-egress/* egress_cni install_render
+e2e/with-hubble/* egress_cni install_render harness_safety
 crates/coordinator/src/gateway/egress_events.rs egress_cni
 crates/coordinator/src/admin/egress_routes.rs egress_cni
 crates/coordinator/src/jobs/* egress_cni

@@ -218,9 +218,33 @@ pub struct RunRow {
     /// session, by a model or by a capability. Written by the start's insert ([`NewRun::api_key`]).
     pub api_key_id: Option<Uuid>,
     pub api_key_name: Option<String>,
+    /// A direct tool call bound to a running capability task (migration 0135, docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the
+    /// bound task's user. `None` for every unbound run. All four binding columns are set together or not at all (`agent_run_binding_shape`).
+    pub subject_principal: Option<Uuid>,
+    /// The bound task's id, capability and external id as they were at the start (snapshots: the task row may be scrubbed later).
+    pub bound_task_id: Option<Uuid>,
+    pub bound_task_capability: Option<String>,
+    pub bound_task_external_id: Option<String>,
+}
+
+/// The binding of a direct tool call to a running capability task (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): written on the
+/// run row by the one start transaction ([`crate::task::create_bound_task_with_run`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTask {
+    /// The bound capability task.
+    pub task: Uuid,
+    /// The bound task's user (the subject of the call).
+    pub subject: Uuid,
+    pub capability: String,
+    pub external_id: String,
 }
 
 impl RunRow {
+    /// `(bound task, subject)` of a task-bound direct tool call; `None` for every other run.
+    pub fn binding(&self) -> Option<(Uuid, Uuid)> {
+        self.bound_task_id.zip(self.subject_principal)
+    }
+
     pub fn status(&self) -> Option<RunStatus> {
         RunStatus::parse(&self.status)
     }
@@ -241,7 +265,8 @@ pub struct RunFilter {
 const COLUMNS: &str = "id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
      parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
      iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at, ended_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, \
-     resume_count, compactions, resumable, execution, approvals, approval_reachable, run_depth, parent_run_id, api_key_id, api_key_name";
+     resume_count, compactions, resumable, execution, approvals, approval_reachable, run_depth, parent_run_id, api_key_id, api_key_name, \
+     subject_principal, bound_task_id, bound_task_capability, bound_task_external_id";
 
 /// `COLUMNS` with every name qualified by the alias `p`, for a `RETURNING` over a join.
 fn prefixed(p: &str) -> String {
@@ -275,27 +300,30 @@ pub async fn insert(
     );
     debug_assert!(!owner.is_nil(), "an agent_run owner is a real instance id, never nil");
     let mut tx = crate::fence::begin_guarded(pool, fence).await?;
-    let id = insert_in_tx(&mut tx, r, owner, lease).await?;
+    let id = insert_in_tx(&mut tx, r, owner, lease, None).await?;
     tx.commit().await?;
     Ok(id)
 }
 
-/// [`insert`]'s statement inside the caller's transaction (the capability background start inserts the run with its child task).
+/// [`insert`]'s statement inside the caller's transaction (the capability background start inserts the run with its child task, a
+/// task-bound direct tool call with its own task and its `bound` binding).
 pub(crate) async fn insert_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     r: &NewRun,
     owner: Uuid,
     lease: Duration,
+    bound: Option<&BoundTask>,
 ) -> anyhow::Result<Uuid> {
     let id = r.id.unwrap_or_else(Uuid::new_v4);
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, approval_reachable, run_depth, parent_run_id, api_key_id, api_key_name) \
+            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, approval_reachable, run_depth, parent_run_id, api_key_id, api_key_name, \
+            subject_principal, bound_task_id, bound_task_capability, bound_task_external_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
                  CASE WHEN $11 = 'running' THEN now() END, $16::int, $17, $18, $19, \
                  CASE WHEN $11 = 'running' THEN $20::uuid END, \
-                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END, $22, $23, $24, $25, $26)",
+                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -323,6 +351,10 @@ pub(crate) async fn insert_in_tx(
     .bind(r.parent_run_id)
     .bind(r.api_key.as_ref().map(|k| k.0))
     .bind(r.api_key.as_ref().map(|k| &k.1))
+    .bind(bound.map(|b| b.subject))
+    .bind(bound.map(|b| b.task))
+    .bind(bound.map(|b| &b.capability))
+    .bind(bound.map(|b| &b.external_id))
     .execute(&mut **tx)
     .await?;
     Ok(id)
@@ -1060,9 +1092,24 @@ impl ApiRun {
                 parent_run_id: new.parent_run_id,
                 api_key_id: new.api_key.as_ref().map(|k| k.0),
                 api_key_name: new.api_key.as_ref().map(|k| k.1.clone()),
+                subject_principal: None,
+                bound_task_id: None,
+                bound_task_capability: None,
+                bound_task_external_id: None,
             },
             deadline_at: Some(deadline_at),
         }
+    }
+
+    /// [`ApiRun::fresh`] of a task-bound direct tool call: the binding's four columns as the insert wrote them.
+    pub fn with_binding(mut self, bound: Option<&BoundTask>) -> ApiRun {
+        if let Some(b) = bound {
+            self.row.subject_principal = Some(b.subject);
+            self.row.bound_task_id = Some(b.task);
+            self.row.bound_task_capability = Some(b.capability.clone());
+            self.row.bound_task_external_id = Some(b.external_id.clone());
+        }
+        self
     }
 }
 
@@ -1357,14 +1404,30 @@ pub async fn progress_of_runs(
     Ok(rows)
 }
 
-/// The principal's API runs that are not finished (`pending`, `running`, `waiting`).
+/// The API runs that are not finished (`pending`, `running`, `waiting`) and count against `principal`'s API cap: its own unbound runs
+/// and every direct tool call bound to one of its tasks (docs/specs/2027-01-01-v2-task-bound-tool-calls.md). A call the principal
+/// started bound to another user's task counts for that user (its subject), not for the principal.
 pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM agent_run WHERE channel_instance_id = $1 AND principal = $2 AND status IN ('pending', 'running', 'waiting')",
+        "SELECT count(*) FROM agent_run WHERE channel_instance_id = $1 \
+           AND ((principal = $2 AND subject_principal IS NULL) OR subject_principal = $2) \
+           AND status IN ('pending', 'running', 'waiting')",
     )
     .bind(API_INSTANCE)
     .bind(principal)
     .fetch_one(pool)
+    .await?)
+}
+
+/// The running own tasks of the direct tool calls bound to `subject`'s tasks (docs/specs/2027-01-01-v2-task-bound-tool-calls.md): the
+/// subject's erase cancels them like the subject's own running tasks.
+pub async fn running_bound_task_ids_of_subject(pool: &PgPool, subject: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT r.task_id FROM agent_run r JOIN task t ON t.id = r.task_id \
+         WHERE r.subject_principal = $1 AND t.status = 'running' ORDER BY r.task_id",
+    )
+    .bind(subject)
+    .fetch_all(pool)
     .await?)
 }
 

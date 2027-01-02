@@ -10,7 +10,7 @@ use axum::Router;
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// The exposed families: the subagent run metrics (run, resume, compaction and approval counters), the output-truncation counter and
-/// `kubeclaw_reply_summary_total`, `kubeclaw_sandbox_exec_total`, the warm sandbox families the managed volume families, the activity hub counters and the background loop families.
+/// `kubeclaw_reply_summary_total`, `kubeclaw_sandbox_exec_total`, the warm sandbox families the managed volume families, the activity hub counters, the egress profile reload families and the background loop families.
 pub fn render_all() -> String {
     let mut out = crate::turn::agent::run_metrics::render();
     out.push_str(&crate::turn::render_output_truncations());
@@ -19,6 +19,7 @@ pub fn render_all() -> String {
     out.push_str(&crate::turn::volume::render());
     out.push_str(&crate::activity::render());
     out.push_str(&crate::output_rules::metrics::render());
+    crate::egress_reload::render(&mut out);
     crate::supervise::render(&mut out);
     crate::singleton::render(&mut out);
     crate::leader::render(&mut out);
@@ -104,6 +105,8 @@ mod tests {
             ("kubeclaw_tool_output_rule_hits_total", "counter"),
             ("kubeclaw_tool_output_scan_overruns_total", "counter"),
             ("kubeclaw_tool_output_rule_build_errors_total", "counter"),
+            ("kubeclaw_egress_profile_reloads_total", "counter"),
+            ("kubeclaw_egress_profile_file_rejected", "gauge"),
             ("kubeclaw_export_files_total", "counter"),
             ("kubeclaw_export_bytes_total", "counter"),
             ("kubeclaw_export_move_seconds", "histogram"),
@@ -146,6 +149,7 @@ mod tests {
             ("kubeclaw_egress_tag_wait_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),
             ("kubeclaw_llm_request_seconds", "histogram"),
+            ("kubeclaw_tool_call_seconds", "histogram"),
             ("kubeclaw_llm_fallbacks_total", "counter"),
             ("kubeclaw_llm_tokens_total", "counter"),
             ("kubeclaw_llm_cost_microusd_total", "counter"),

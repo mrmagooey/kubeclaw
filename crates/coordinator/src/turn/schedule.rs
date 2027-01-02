@@ -35,7 +35,8 @@ pub fn partition_segments(eligible: &[bool]) -> Vec<Segment> {
 }
 
 /// The operator egress gate of a registry tool (the same pure lookup `admit_tool_call` makes); `Unbound` for every other source.
-/// Resolved at partition time and again at admission, so the two cannot disagree.
+/// Resolved at partition time and again at admission; a reload in between can make them disagree, but admission (which decides the
+/// approval) runs serially even inside a parallel segment, and the runner compares the admitted gate at spawn.
 pub(super) fn egress_gate_of(jobs: &dyn JobRunner, tool: &VisibleTool) -> EgressGate {
     match &tool.source {
         ToolSource::Registry(manifest) => jobs.egress_gate(manifest),
@@ -127,6 +128,7 @@ mod tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         };
         VisibleTool {
             name: name.to_string(),
@@ -156,5 +158,13 @@ mod tests {
         ]})));
         let got = eligibility(&jobs, &visible, names.iter().copied());
         assert_eq!(got, vec![true, false, false, false, false, true], "ImageMismatch is a barrier; the rest are unchanged");
+        // a tool that declares network: profile with no binding is refused at admission (Missing): a barrier, even opted in
+        let mut declared = registry_tool("declared", true);
+        if let ToolSource::Registry(row) = &mut declared.source {
+            row.network = Some(kubeclaw_store::registry::ToolNetwork::Profile);
+        }
+        let visible = vec![registry_tool("par", true), declared];
+        let got = eligibility(&jobs, &visible, ["par", "declared"].iter().copied());
+        assert_eq!(got, vec![true, false], "Missing is a barrier");
     }
 }

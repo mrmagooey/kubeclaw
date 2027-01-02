@@ -4,6 +4,8 @@
 
 > **Extended (API programme, cycle F):** `GET /v1/tools` lists the tools a caller may call (D6's decision, `turn::agent::tool_callable`, shared with the start; a tool-scoped key reaches it, narrowed to its scope) and `GET /v1/agent-profiles` the profiles an API run may name (`docs/ADMIN-API.md`).
 
+> **Amended (task-bound calls):** a start may bind the call to a running capability task with `bound_task` (`{capability, external_id}`); the call then runs under a copy of the task's target scope, is charged to and erased with the task's user, and ends with the task, while the caller's grants still decide what may be called (`docs/specs/2027-01-01-v2-task-bound-tool-calls.md`).
+
 Date: 2026-12-05. Status: built (branch `feat/tool-call-api`). Related: `2026-12-02-v2-agent-run-api.md` (the API this extends),
 `2026-11-24-v2-agent-run-approvals.md` (parking), `2026-11-20-v2-structured-approvals.md` (API keys and approvals).
 

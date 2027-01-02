@@ -605,6 +605,7 @@ pub fn build_warm_pod(
         job_id: None,
         // unscoped: warm sandbox pod spec (the pod mints nothing here)
         scope: kubeclaw_broker::ScopeClaim::Unscoped,
+        egress_admitted: None,
     };
     let mut job = build_job_json(
         namespace,
@@ -767,6 +768,7 @@ mod spec_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            network: None,
         }
     }
 
@@ -780,6 +782,7 @@ mod spec_tests {
             turn_id: "turn-00000001".to_string(),
             workspace: "/workspace".to_string(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 
@@ -802,6 +805,7 @@ mod spec_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let job = build_job_spec(
             "ns",
@@ -1350,6 +1354,7 @@ mod spec_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let job = build_job_spec_with(
             "ns",
@@ -1390,6 +1395,7 @@ mod spec_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let job = build_job_spec_with(
             "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", envs, "10.96.0.53", "kubeclaw-coordinator:e2e",
@@ -1424,6 +1430,7 @@ mod spec_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
@@ -1571,6 +1578,7 @@ mod spec_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let job = build_job_spec_with(
             "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
@@ -1794,6 +1802,7 @@ mod spec_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         };
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
@@ -3250,6 +3259,7 @@ pub(super) mod sandbox_tests {
                 work_mib: 128,
             }),
             volumes: Vec::new(),
+            network: None,
         }
     }
 
@@ -3263,6 +3273,7 @@ pub(super) mod sandbox_tests {
             turn_id: "turn-1".into(),
             workspace: "/workspace/turn-1".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         }
     }
 

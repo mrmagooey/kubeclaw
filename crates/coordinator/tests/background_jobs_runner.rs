@@ -151,6 +151,7 @@ fn tool_row() -> ToolManifestRow {
         run_as: None,
         shm_mib: None,
         exec: None,
+        network: None,
     }
 }
 
@@ -168,6 +169,7 @@ fn fresh_mode(row: &TaskRow) -> Mode {
             turn_id: "t".into(),
             workspace: "/workspace/t".into(),
             scope: kubeclaw_broker::ScopeClaim::Unscoped,
+            egress_admitted: None,
         },
         principal: row.principal,
         attachments: vec![],

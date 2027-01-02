@@ -22,7 +22,7 @@ use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::turn::agent::SYSTEM_PREFIX;
 use kubeclaw_coordinator::turn::approval::Decision;
 use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
-use kubeclaw_coordinator::turn::sandbox::{exec_total, SANDBOX_EXEC_TOOL};
+use kubeclaw_coordinator::turn::sandbox::{exec_total, SANDBOX_EXEC_TOOL, SANDBOX_NONE_AVAILABLE, SANDBOX_NO_USER, SANDBOX_SWITCHED_OFF};
 use kubeclaw_coordinator::turn::{OutboundRich, TurnKind};
 use kubeclaw_coordinator::{run_turn, FakeCapability, OutboundSink, RouteOutcome, TurnDeps};
 use kubeclaw_store::agent_profile::{self, AgentMode, AgentProfile};
@@ -364,6 +364,30 @@ async fn not_offered_when_the_switch_is_off() {
     let w = world(vec![done()], vec![sb("sw_a", "always", any())], Opts { disabled: true, ..Default::default() }).await;
     run(&w).await;
     assert!(offered(&w, 0).is_none());
+}
+
+/// A call to the sandbox tool on a turn that was not offered it is answered with why, never `unknown tool`, and never names a sandbox.
+#[tokio::test]
+async fn a_call_to_the_sandbox_tool_when_it_was_not_offered_says_why() {
+    let not_offered = |reason: &str| (format!("{SANDBOX_EXEC_TOOL} is not offered on this turn: {reason}"), true);
+    let script = || vec![batch(vec![call("c1", args("sw_a", json!(["/bin/true"])))]), done()];
+
+    let w = world(script(), vec![sb("sw_a", "always", any())], Opts { disabled: true, ..Default::default() }).await;
+    run(&w).await;
+    assert_eq!(seen(&w, "c1"), not_offered(SANDBOX_SWITCHED_OFF));
+    assert!(w.jobs.received().is_empty());
+
+    let w = world(script(), vec![sb("sw_a", "always", any())], Opts::default()).await;
+    run_kind(&w, TurnKind::Scheduled, "s1").await;
+    assert_eq!(seen(&w, "c1"), not_offered(SANDBOX_NO_USER));
+    assert!(w.jobs.received().is_empty());
+
+    let w = world(script(), vec![sb("sw_a", "always", any()).ungranted()], Opts::default()).await;
+    run(&w).await;
+    let (text, is_error) = seen(&w, "c1");
+    assert_eq!((text.clone(), is_error), not_offered(SANDBOX_NONE_AVAILABLE));
+    assert!(!text.contains("sw_a") && !text.contains("sandbox:"), "{text}");
+    assert!(w.jobs.received().is_empty());
 }
 
 #[tokio::test]
@@ -841,6 +865,30 @@ async fn a_background_run_that_names_the_tool_parks_on_the_sandbox_approval() {
     let parked_call: Value = sqlx::query_scalar("SELECT parked_call FROM agent_run").fetch_one(&w.pool).await.unwrap();
     assert!(parked_call["canonical_args"].as_str().unwrap().contains("\"argv\":[\"/bin/ls\"]"), "{parked_call}");
     assert!(w.jobs.received().is_empty(), "nothing ran");
+}
+
+/// The agent tools named where they were not offered: inside a background run `start_agent` can never be used and `run_agent` needs a
+/// nesting profile; on a turn with no agent grant the generic reason names no profile.
+#[tokio::test]
+async fn a_call_to_an_agent_tool_when_it_was_not_offered_says_why() {
+    const RUN: &str = "kubeclaw/run_agent";
+    let calls = vec![
+        StreamEvent::ToolCall { id: "a1".into(), name: START.into(), arguments: json!({"profile": "agt_flat", "task": "x"}) },
+        StreamEvent::ToolCall { id: "a2".into(), name: RUN.into(), arguments: json!({"profile": "agt_flat", "task": "x"}) },
+        StreamEvent::End { stop_reason: "tool_use".into() },
+    ];
+    let w = bg_world(&[("agt_flat", vec![])], vec![("task-agt_flat".into(), vec![calls, text_turn("done")])]).await;
+    start_all(&w).await;
+    let last = w.router.run_reqs.lock().unwrap().last().cloned().expect("the run asked its model twice");
+    let not_offered = |tool: &str, reason: &str| format!("{tool} is not offered on this turn: {reason}");
+    assert_eq!(result_text(&last, "a1"), not_offered(START, kubeclaw_coordinator::turn::tools::AGENT_NO_BACKGROUND_IN_RUN));
+    assert_eq!(result_text(&last, "a2"), not_offered(RUN, kubeclaw_coordinator::turn::tools::AGENT_NO_NESTING));
+
+    let w = world(vec![batch(vec![StreamEvent::ToolCall { id: "a3".into(), name: RUN.into(), arguments: json!({"profile": "secret_prof", "task": "x"}) }]), done()], vec![], Opts::default()).await;
+    run(&w).await;
+    let (text, is_error) = seen(&w, "a3");
+    assert_eq!((text.as_str(), is_error), (not_offered(RUN, kubeclaw_coordinator::turn::tools::AGENT_NONE_AVAILABLE).as_str(), true));
+    assert!(!text.contains("secret_prof"), "{text}");
 }
 
 #[tokio::test]

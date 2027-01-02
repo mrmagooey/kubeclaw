@@ -318,6 +318,7 @@ pub fn request(w: &W, task: &str) -> BackgroundRunRequest {
         max_nested_calls: 100,
         target_scope: None,
         scope_required: false,
+        max_iterations: None,
     }
 }
 

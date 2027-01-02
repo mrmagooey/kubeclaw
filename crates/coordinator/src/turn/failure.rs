@@ -165,7 +165,8 @@ pub fn from_job_error_tail(tail: &str) -> FailureCode {
         WORKSPACE_NOT_PREPARED,
         crate::jobs::disabled::TOOL_EXECUTION_DISABLED,
     ];
-    if platform.contains(&tail) {
+    // A tool that declares `network: "profile"` refused at spawn for want of a binding: the same class as at admission.
+    if platform.contains(&tail) || crate::egress::is_unbound_message(tail) {
         FailureCode::ToolUnavailable
     } else {
         FailureCode::ToolError
@@ -309,6 +310,11 @@ mod tests {
             assert_eq!(from_job_result(&err(tail)), Some(F::ToolUnavailable), "{tail}");
         }
         assert_eq!(from_job_result(&err("oops: the tool could not be run, sorry")), Some(F::ToolError));
+        // A declaring tool refused at spawn for want of a binding is the platform's, like the same refusal at admission.
+        assert_eq!(from_job_error_tail(&crate::egress::unbound_message("t")), F::ToolUnavailable);
+        let within = format!("my tool says: {}", crate::egress::unbound_message("t"));
+        assert_eq!(from_job_error_tail(&within), F::ToolError, "a tail merely containing the text is the tool's own");
+        assert_eq!(from_job_error_tail(&crate::egress::unbound_message("a' b")), F::ToolError, "a quote in the name is not a tool name");
     }
 
     #[test]
